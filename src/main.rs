@@ -1,0 +1,485 @@
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand};
+use serde_json::json;
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use stylus::{
+    CameraTrack, CoordSpace, PointerEvent, PointerTrack, StylusConfig, VideoSource, blank_canvas,
+    composite_frame, extract_video_frame, normalize_and_validate_events, parse_events,
+    probe_video, render_video_stream, validate_config,
+};
+
+#[derive(Parser)]
+#[command(name = "stylus")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Args)]
+struct CommonTuningArgs {
+    #[arg(long, value_enum, default_value_t = CoordSpace::Normalized)]
+    coords: CoordSpace,
+    #[arg(long)]
+    width: Option<u32>,
+    #[arg(long)]
+    height: Option<u32>,
+    #[arg(long)]
+    no_synthesize: bool,
+    #[arg(long)]
+    no_zero_phase: bool,
+    #[arg(long)]
+    no_auto_zoom: bool,
+    #[arg(long, allow_negative_numbers = true)]
+    zoom_scale: Option<f64>,
+    #[arg(long, allow_negative_numbers = true)]
+    cursor_scale: Option<f64>,
+    #[arg(long)]
+    no_ripple: bool,
+    #[arg(long)]
+    blur_samples: Option<usize>,
+    #[arg(long, allow_negative_numbers = true)]
+    idle_hide: Option<f64>,
+    #[arg(long, allow_negative_numbers = true)]
+    loop_return: Option<f64>,
+    #[arg(long)]
+    config: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    Validate {
+        events: PathBuf,
+        #[arg(long, value_enum, default_value_t = CoordSpace::Normalized)]
+        coords: CoordSpace,
+        #[arg(long)]
+        width: Option<u32>,
+        #[arg(long)]
+        height: Option<u32>,
+    },
+    Trace {
+        events: PathBuf,
+        #[arg(long, allow_negative_numbers = true)]
+        duration: f64,
+        #[arg(long, default_value_t = 60.0, allow_negative_numbers = true)]
+        fps: f64,
+        #[command(flatten)]
+        tuning: CommonTuningArgs,
+    },
+    Frame {
+        events: PathBuf,
+        #[arg(long, allow_negative_numbers = true)]
+        at: f64,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long = "in", conflicts_with = "blank")]
+        input_video: Option<PathBuf>,
+        #[arg(long)]
+        blank: Option<String>,
+        #[arg(long, allow_negative_numbers = true)]
+        duration: Option<f64>,
+        #[arg(long, default_value_t = 60.0, allow_negative_numbers = true)]
+        fps: f64,
+        #[command(flatten)]
+        tuning: CommonTuningArgs,
+    },
+    Render {
+        events: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long = "in", conflicts_with = "blank")]
+        input_video: Option<PathBuf>,
+        #[arg(long)]
+        blank: Option<String>,
+        #[arg(long, allow_negative_numbers = true)]
+        duration: Option<f64>,
+        #[arg(long, allow_negative_numbers = true)]
+        fps: Option<f64>,
+        #[command(flatten)]
+        tuning: CommonTuningArgs,
+    },
+}
+
+struct InputReader {
+    stdin_used: bool,
+}
+
+impl InputReader {
+    fn new() -> Self {
+        Self { stdin_used: false }
+    }
+
+    fn read_text(&mut self, path: &Path) -> Result<String> {
+        if path == Path::new("-") {
+            if self.stdin_used {
+                bail!("stdin `-` cannot be read more than once in a single invocation");
+            }
+            self.stdin_used = true;
+            let mut buf = String::new();
+            io::stdin()
+                .read_to_string(&mut buf)
+                .context("read stdin")?;
+            Ok(buf)
+        } else {
+            fs::read_to_string(path).with_context(|| format!("read {}", path.display()))
+        }
+    }
+}
+
+fn parse_dimensions(raw: &str) -> Result<(u32, u32)> {
+    let parts: Vec<&str> = raw.split(['x', 'X']).collect();
+    if parts.len() != 2 {
+        bail!("invalid dimensions `{raw}`; expected <WIDTH>x<HEIGHT>");
+    }
+    let w = parts[0]
+        .parse::<u32>()
+        .with_context(|| format!("invalid width in `{raw}`"))?;
+    let h = parts[1]
+        .parse::<u32>()
+        .with_context(|| format!("invalid height in `{raw}`"))?;
+    if w == 0 || h == 0 {
+        bail!("dimensions `{raw}` must be positive");
+    }
+    Ok((w, h))
+}
+
+fn load_and_apply_config(reader: &mut InputReader, tuning: &CommonTuningArgs) -> Result<StylusConfig> {
+    let mut cfg = if let Some(path) = &tuning.config {
+        let raw = reader.read_text(path)?;
+        serde_json::from_str::<StylusConfig>(&raw)
+            .with_context(|| format!("parse config {}", path.display()))?
+    } else {
+        StylusConfig::default()
+    };
+
+    if tuning.no_synthesize {
+        cfg.motion.synthesize_discrete = false;
+    }
+    if tuning.no_zero_phase {
+        cfg.motion.zero_phase = false;
+    }
+    if tuning.no_auto_zoom {
+        cfg.camera.auto_zoom = false;
+    }
+    if let Some(z) = tuning.zoom_scale {
+        cfg.camera.zoom_scale = z;
+    }
+    if let Some(cs) = tuning.cursor_scale {
+        cfg.motion.cursor_scale = cs;
+    }
+    if tuning.no_ripple {
+        cfg.motion.ripple_enabled = false;
+    }
+    if let Some(bs) = tuning.blur_samples {
+        cfg.motion.motion_blur_samples = bs;
+    }
+    if let Some(ih) = tuning.idle_hide {
+        cfg.motion.idle_hide_after = Some(ih);
+    }
+    if let Some(lr) = tuning.loop_return {
+        cfg.motion.loop_return = Some(lr);
+    }
+
+    if let Err(errs) = validate_config(&cfg) {
+        bail!("invalid configuration: {}", errs.join("; "));
+    }
+
+    Ok(cfg)
+}
+
+fn resolve_dims(
+    width: Option<u32>,
+    height: Option<u32>,
+    fallback: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    match (width, height) {
+        (Some(w), Some(h)) => Some((w, h)),
+        (None, None) => fallback,
+        _ => None,
+    }
+}
+
+fn read_and_prepare_events(
+    reader: &mut InputReader,
+    path: &Path,
+    coords: CoordSpace,
+    dims: Option<(u32, u32)>,
+) -> Result<Vec<PointerEvent>> {
+    let text = reader.read_text(path)?;
+    let parsed = parse_events(&text).map_err(|e| anyhow::anyhow!("parse events: {e}"))?;
+    normalize_and_validate_events(&parsed, coords, dims)
+        .map_err(|errs| anyhow::anyhow!("invalid events: {}", errs.join("; ")))
+}
+
+fn run(cli: Cli) -> Result<u8> {
+    let mut reader = InputReader::new();
+    match cli.cmd {
+        Cmd::Validate {
+            events,
+            coords,
+            width,
+            height,
+        } => {
+            let text = reader.read_text(&events)?;
+            let parsed = parse_events(&text).map_err(|e| anyhow::anyhow!("parse events: {e}"))?;
+            let dims = resolve_dims(width, height, None);
+            if matches!((width, height), (Some(_), None) | (None, Some(_))) {
+                eprintln!("stylus: --width and --height must both be provided");
+                return Ok(1);
+            }
+            match normalize_and_validate_events(&parsed, coords, dims) {
+                Ok(_) => Ok(0),
+                Err(errs) => {
+                    for e in errs {
+                        eprintln!("stylus: {e}");
+                    }
+                    Ok(1)
+                }
+            }
+        }
+        Cmd::Trace {
+            events,
+            duration,
+            fps,
+            tuning,
+        } => {
+            if !duration.is_finite() || duration < 0.0 {
+                bail!("--duration must be finite and >= 0");
+            }
+            if !fps.is_finite() || fps <= 0.0 {
+                bail!("--fps must be finite and > 0");
+            }
+            if matches!((tuning.width, tuning.height), (Some(_), None) | (None, Some(_))) {
+                bail!("--width and --height must both be provided");
+            }
+            let cfg = load_and_apply_config(&mut reader, &tuning)?;
+            let dims = resolve_dims(tuning.width, tuning.height, None);
+            let norm = read_and_prepare_events(&mut reader, &events, tuning.coords, dims)?;
+            let pointer_track = PointerTrack::build(&norm, duration, &cfg.motion);
+            let camera_track = CameraTrack::build(&norm, duration, &cfg.camera);
+
+            let mut idx = 0usize;
+            loop {
+                let t = idx as f64 / fps;
+                if t > duration + 1e-9 {
+                    break;
+                }
+                let tc = t.min(duration);
+                let pf = pointer_track.evaluate(tc);
+                let cf = camera_track.evaluate(tc);
+                let row = json!({
+                    "t": tc,
+                    "pointer": pf,
+                    "camera": cf,
+                });
+                println!("{}", serde_json::to_string(&row)?);
+                if duration == 0.0 {
+                    break;
+                }
+                idx += 1;
+            }
+            Ok(0)
+        }
+        Cmd::Frame {
+            events,
+            at,
+            out,
+            input_video,
+            blank,
+            duration,
+            fps,
+            tuning,
+        } => {
+            if !at.is_finite() || at < 0.0 {
+                bail!("--at must be finite and >= 0");
+            }
+            if !fps.is_finite() || fps <= 0.0 {
+                bail!("--fps must be finite and > 0");
+            }
+            if matches!((tuning.width, tuning.height), (Some(_), None) | (None, Some(_))) {
+                bail!("--width and --height must both be provided");
+            }
+            let cfg = load_and_apply_config(&mut reader, &tuning)?;
+
+            let (src_w, src_h, raw_rgba, src_duration, in_path_opt) =
+                match (input_video, blank) {
+                    (Some(v_path), None) => {
+                        let info = probe_video(&v_path)?;
+                        let seek_t = if info.duration > 0.002 {
+                            at.min(info.duration - 0.001).max(0.0)
+                        } else {
+                            at
+                        };
+                        let buf = extract_video_frame(&v_path, seek_t, &info)?;
+                        (info.width, info.height, buf, info.duration.max(at), Some(v_path))
+                    }
+                    (None, Some(blank_spec)) => {
+                        let (w, h) = parse_dimensions(&blank_spec)?;
+                        let d = match duration {
+                            Some(d) => {
+                                if !d.is_finite() || d <= 0.0 {
+                                    bail!("--duration must be finite and > 0");
+                                }
+                                d
+                            }
+                            None => (at + 1.0).max(1.0),
+                        };
+                        (w, h, blank_canvas(w, h), d, None)
+                    }
+                    _ => bail!("frame requires exactly one of --in <video> or --blank <WxH>"),
+                };
+
+            let dims = resolve_dims(tuning.width, tuning.height, Some((src_w, src_h)));
+            let norm = read_and_prepare_events(&mut reader, &events, tuning.coords, dims)?;
+            let last_ev_t = norm.last().map_or(0.0, |e| e.t);
+            let track_duration = if in_path_opt.is_some() || duration.is_some() {
+                src_duration
+            } else {
+                src_duration.max(last_ev_t + 0.5)
+            };
+
+            let pointer_track = PointerTrack::build(&norm, track_duration, &cfg.motion);
+            let camera_track = CameraTrack::build(&norm, track_duration, &cfg.camera);
+            let tc = at.min(track_duration);
+            let pf = pointer_track.evaluate(tc);
+            let cf = camera_track.evaluate(tc);
+
+            let pixmap = composite_frame(
+                &raw_rgba,
+                src_w,
+                src_h,
+                src_w,
+                src_h,
+                pf.as_ref(),
+                &cf,
+                &cfg.motion,
+                fps,
+            );
+            if let Some(parent) = out.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("create parent dir {}", parent.display()))?;
+            }
+            pixmap
+                .save_png(&out)
+                .with_context(|| format!("save PNG {}", out.display()))?;
+
+            let summary = json!({
+                "t": tc,
+                "out": out,
+                "width": src_w,
+                "height": src_h,
+                "pointer": pf,
+                "camera": cf,
+            });
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            Ok(0)
+        }
+        Cmd::Render {
+            events,
+            out,
+            input_video,
+            blank,
+            duration,
+            fps,
+            tuning,
+        } => {
+            if let Some(f) = fps
+                && (!f.is_finite() || f <= 0.0)
+            {
+                bail!("--fps must be finite and > 0");
+            }
+            if matches!((tuning.width, tuning.height), (Some(_), None) | (None, Some(_))) {
+                bail!("--width and --height must both be provided");
+            }
+            let cfg = load_and_apply_config(&mut reader, &tuning)?;
+
+            enum OwnedSource {
+                Video {
+                    path: PathBuf,
+                    w: u32,
+                    h: u32,
+                    fps: f64,
+                    dur: f64,
+                },
+                Blank {
+                    w: u32,
+                    h: u32,
+                    dur: f64,
+                },
+            }
+
+            let owned = match (input_video, blank) {
+                (Some(v_path), None) => {
+                    let info = probe_video(&v_path)?;
+                    OwnedSource::Video {
+                        path: v_path,
+                        w: info.width,
+                        h: info.height,
+                        fps: info.fps,
+                        dur: info.duration,
+                    }
+                }
+                (None, Some(blank_spec)) => {
+                    let (w, h) = parse_dimensions(&blank_spec)?;
+                    let d = duration
+                        .context("--blank requires --duration <sec> for render")?;
+                    if !d.is_finite() || d <= 0.0 {
+                        bail!("--duration must be finite and > 0");
+                    }
+                    OwnedSource::Blank { w, h, dur: d }
+                }
+                _ => bail!("render requires exactly one of --in <video> or --blank <WxH>"),
+            };
+
+            let (src_w, src_h, src_fps, src_dur) = match &owned {
+                OwnedSource::Video {
+                    w, h, fps, dur, ..
+                } => (*w, *h, *fps, *dur),
+                OwnedSource::Blank { w, h, dur } => (*w, *h, 60.0, *dur),
+            };
+
+            let dims = resolve_dims(tuning.width, tuning.height, Some((src_w, src_h)));
+            let norm = read_and_prepare_events(&mut reader, &events, tuning.coords, dims)?;
+            let pointer_track = PointerTrack::build(&norm, src_dur, &cfg.motion);
+            let camera_track = CameraTrack::build(&norm, src_dur, &cfg.camera);
+
+            let src_ref = match &owned {
+                OwnedSource::Video { path, .. } => VideoSource::Video(path.as_path()),
+                OwnedSource::Blank { w, h, dur } => VideoSource::Blank {
+                    width: *w,
+                    height: *h,
+                    duration: *dur,
+                },
+            };
+
+            let summary = render_video_stream(
+                src_ref,
+                &out,
+                fps,
+                &pointer_track,
+                &camera_track,
+                &cfg.motion,
+                src_w,
+                src_h,
+                src_fps,
+                src_dur,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            Ok(0)
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            eprintln!("stylus: {e:#}");
+            ExitCode::from(2)
+        }
+    }
+}
