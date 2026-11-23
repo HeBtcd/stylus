@@ -1607,3 +1607,82 @@ fn frame_multi_at_validation_errors_exit_2() {
     );
     assert_eq!(bad_inf_at.status.code(), Some(2));
 }
+
+#[test]
+fn render_frames_sequence_and_frame_extraction() {
+    let dir = TestDir::new("frames_seq");
+    let frames_dir = dir.file("frames");
+    fs::create_dir_all(&frames_dir).unwrap();
+
+    let make_solid_png = |path: &Path, r: u8, g: u8, b: u8| {
+        let mut pm = Pixmap::new(320, 240).unwrap();
+        for px in pm.pixels_mut() {
+            *px = tiny_skia::PremultipliedColorU8::from_rgba(r, g, b, 255).unwrap();
+        }
+        pm.save_png(path).unwrap();
+    };
+    make_solid_png(&frames_dir.join("000000.png"), 200, 30, 30);
+    make_solid_png(&frames_dir.join("000001.png"), 30, 200, 30);
+
+    let ev_p = dir.write_file(
+        "pointer.jsonl",
+        concat!(
+            "{\"t\":0.0,\"x\":0.2,\"y\":0.2,\"kind\":\"move\"}\n",
+            "{\"t\":0.5,\"x\":0.5,\"y\":0.5,\"kind\":\"click\"}\n"
+        ),
+    );
+
+    let grid_png = dir.file("grid.png");
+    let grid_raw = run_stylus_ok(
+        &[
+            "frame",
+            ev_p.to_str().unwrap(),
+            "--frames",
+            frames_dir.to_str().unwrap(),
+            "--step-duration",
+            "0.5",
+            "--at",
+            "0.1,0.6",
+            "--tile-width",
+            "160",
+            "--no-auto-zoom",
+            "--out",
+            grid_png.to_str().unwrap(),
+        ],
+        None,
+    );
+    let grid_summary: Value = serde_json::from_str(&grid_raw).unwrap();
+    assert_eq!(grid_summary["frames"].as_array().unwrap().len(), 2);
+
+    let pm_grid = Pixmap::decode_png(&fs::read(&grid_png).unwrap()).unwrap();
+    let [r0, g0, b0, _] = pixel_rgba(&pm_grid, 4 + 8, 4 + 8);
+    assert!(r0 > 150 && g0 < 60 && b0 < 60, "expected red tile 0, got [{r0},{g0},{b0}]");
+    let [r1, g1, b1, _] = pixel_rgba(&pm_grid, 4 + 160 + 4 + 8, 4 + 8);
+    assert!(g1 > 150 && r1 < 60 && b1 < 60, "expected green tile 1, got [{r1},{g1},{b1}]");
+
+    let out_mp4 = dir.file("walk.mp4");
+    let summary_raw = run_stylus_ok(
+        &[
+            "render",
+            ev_p.to_str().unwrap(),
+            "--frames",
+            frames_dir.to_str().unwrap(),
+            "--step-duration",
+            "0.5",
+            "--fps",
+            "20",
+            "--no-auto-zoom",
+            "--out",
+            out_mp4.to_str().unwrap(),
+        ],
+        None,
+    );
+    let summary: Value = serde_json::from_str(&summary_raw).unwrap();
+    assert_eq!(summary["width"], 320);
+    assert_eq!(summary["height"], 240);
+    assert_eq!(summary["frames"], 20);
+    assert!((summary["duration"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+
+    let probe = ffprobe_json(&out_mp4);
+    assert_eq!(probe["streams"][0]["nb_read_frames"].as_str(), Some("20"));
+}
