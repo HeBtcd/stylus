@@ -1,16 +1,16 @@
 ---
 name: stylus
-description: Validate pointer event logs, evaluate smoothed pointer and auto-zoom camera tracks, composite diagnostic PNG frames, and render cursor-animated videos with stylus.
+description: Validate pointer event logs, evaluate smoothed pointer and auto-zoom camera tracks, composite diagnostic PNG frames or multi-frame grid sheets, and render cursor-animated videos with stylus.
 ---
 
 # stylus
 
-Operational reference for the `stylus` CLI.
+Operational reference for the `stylus` CLI and library crate.
 
 ## Workflow
 
 1. Validate event syntax and coordinates with `stylus validate`.
-2. Inspect numeric pointer/camera trajectories with `stylus trace`, or inspect a single frame with `stylus frame --blank <WxH>` (no `ffmpeg` required) or `stylus frame --in <video>`.
+2. Inspect numeric pointer/camera trajectories with `stylus trace`, or inspect single/multi-timestamp frames with `stylus frame --blank <WxH>` (no `ffmpeg` required) or `stylus frame --in <video>`.
 3. Render final video with `stylus render`.
 
 ## CLI Subcommands
@@ -57,22 +57,31 @@ stylus trace [OPTIONS] --duration <DURATION> <EVENTS>
 ### `frame`
 
 ```text
-stylus frame [OPTIONS] --at <AT> --out <OUT> <EVENTS>
+stylus frame [OPTIONS] --at <AT>... --out <OUT> <EVENTS>
 ```
 
 | Flag | Type / Values | Default | Notes |
 |---|---|---|---|
-| `--at` | `f64` (required) | — | Finite, `>= 0`; evaluated at `at.min(track_duration)` |
+| `--at` | `f64` list (required) | — | One or more finite timestamps `>= 0` (comma-separated `--at <t1,t2,...>` or repeated `--at <t>`); each `req_t` is evaluated at `tc = req_t.min(track_duration)` |
 | `--out` | `Path` (required) | — | Output PNG path; parent directories created if needed |
 | `--in` | `Path` | — | Source video (conflicts with `--blank`) |
 | `--blank` | `<WIDTH>x<HEIGHT>` | — | Case-insensitive `x`; positive `u32` dimensions; dark `#141821` canvas with `#222936` `64` px grid (conflicts with `--in`) |
-| `--duration` | `f64` | — | With `--blank`: finite, `> 0`; if omitted with `--blank`, uses `max(at + 1.0, 1.0, last_event_t + 0.5)`. Ignored with `--in` |
+| `--duration` | `f64` | — | With `--blank`: finite, `> 0`; if omitted with `--blank`, uses `max(max_at + 1.0, 1.0, last_event_t + 0.5)` where `max_at` is the maximum requested `--at`. Ignored with `--in` |
 | `--fps` | `f64` | `60` | Finite, `> 0`; scales per-frame velocity for motion blur |
+| `--cols` | `u32` | `4` | Grid column cap when multiple `--at` timestamps are supplied; must be `>= 1` when `at.len() > 1` |
+| `--tile-width` | `u32` | `320` | Tile width in pixels when multiple `--at` timestamps are supplied; must be `>= 16` when `at.len() > 1` |
 | Common tuning flags | see below | — | If `--width`/`--height` are omitted, `--coords pixels` falls back to source/blank dimensions |
 
 - Requires exactly one of `--in` or `--blank`.
-- With `--in`, extracts video frame at `at.min(duration - 0.001).max(0.0)` (when `duration > 0.002`, else `at`), and sets `track_duration = info.duration.max(at)`.
-- Writes PNG to `--out` and prints pretty-printed JSON summary to `stdout`.
+- With `--in`, probes source video and sets `track_duration = info.duration.max(max_at)`. For each requested timestamp `req_t`, extracts the video frame at `req_t.min(info.duration - 0.001).max(0.0)` when `info.duration > 0.002` (else `req_t`).
+- **Single-timestamp mode** (`--at <t>`, `at.len() == 1`):
+  - Composites a full-size (`src_w x src_h`) PNG and writes it to `--out`.
+  - Prints pretty-printed single-frame JSON summary to `stdout`.
+- **Multi-timestamp grid mode** (`--at <t1,t2,...>` or repeated `--at`, `at.len() > 1`):
+  - Requires `--cols >= 1` and `--tile-width >= 16`.
+  - Computes aspect-preserved tile dimensions `tile_w = tile_width` and `tile_h = round(tile_w * src_h / src_w).max(16)`, compositing each timestamp into a `tile_w x tile_h` tile.
+  - Arranges tiles via `compose_frame_grid` with `actual_cols = cols.min(tiles.len()).max(1)`, `rows = ceil(tiles.len() / actual_cols)`, `4` px padding (`pad = 4`) around and between tiles on a `#0F131A` (`rgb(15, 19, 26)`) background, and a `1` px `#465268` (`rgb(70, 82, 104)`) border around each tile (`grid_w = actual_cols * tile_w + (actual_cols + 1) * 4`, `grid_h = rows * tile_h + (rows + 1) * 4`).
+  - Writes the tiled grid PNG to `--out` and prints pretty-printed grid JSON summary to `stdout`.
 
 ### `render`
 
@@ -146,7 +155,27 @@ Event kind groupings:
 - `normalized` (`--coords normalized`, default): `x` and `y` must satisfy `0.0 <= x <= 1.0` and `0.0 <= y <= 1.0`.
 - `pixels` (`--coords pixels`): requires positive `(width, height)` from `--width`/`--height` (or fallback to `--in`/`--blank` dimensions in `frame`/`render`). Normalizes `x /= width`, `y /= height`, and `target_box` `{x /= width, y /= height, w /= width, h /= height}`, then requires `0.0 <= x <= 1.0` and `0.0 <= y <= 1.0`.
 - All track evaluations (`trace`, `frame`) emit normalized coordinates in `[0.0, 1.0]`.
-- **Viewport projection**: When `zoom > 1.0001`, `crop_w = crop_h = 1.0 / zoom` (otherwise `crop_x = 0, crop_y = 0, crop_w = 1, crop_h = 1`). `snap_edges` anchors viewport borders within `[0, 1 - crop_w]` and `[0, 1 - crop_h]`. Screen pixel position of cursor is `((x - crop_x) / crop_w) * dst_w`, `((y - crop_y) / crop_h) * dst_h`.
+- **Viewport projection**: When `zoom > 1.0001` (`place_viewport` threshold `> 1.000_001`), `crop_w = crop_h = 1.0 / zoom` (otherwise `crop_x = 0, crop_y = 0, crop_w = 1, crop_h = 1`). `snap_edges` anchors viewport borders within `[0, 1 - crop_w]` and `[0, 1 - crop_h]`. Screen pixel position of cursor is `((x - crop_x) / crop_w) * dst_w`, `((y - crop_y) / crop_h) * dst_h`.
+
+## Physics & Track Evaluation Behavior (`src/track.rs`, `src/camera.rs`)
+
+Both `PointerTrack` and `CameraTrack` precompute samples on a `240` Hz grid (`dt = 1.0 / 240.0` seconds) over `[0.0, duration]` using the 3-atom second-order dynamics primitives (`step`, `kick`, `try_stop`):
+
+- **Pointer `(x, y)` filtering (`filter_xy`)**:
+  - Samples raw target positions across the `240` Hz grid (linearly interpolating between events when `0 < gap <= 0.12`, or `gap <= 0.50` with `dist <= 0.03`, otherwise holding the previous position; applies smootherstep `loop_return` toward the first event over the trailing `loop_return` seconds if configured).
+  - Selects per-step dynamics (`dynamics_for_time`): `near_click_dynamics` when the next click is within `0.14s` (`0 <= click.t - t <= 0.14`), else `drag_dynamics` when the latest event at or before `t` is `drag_start` or `drag_move`, else `move_dynamics`.
+  - **Forward pass**: Advances `sx` and `sy` using analytical `step(DynamicsState { value: raw[i - 1], velocity: (raw[i] - raw[i - 1]) / dt }, state, def, dt)` (linearly varying target from `raw[i - 1]` with slope `v_in = (raw[i] - raw[i - 1]) / dt` over `dt`), followed by `try_stop(state, raw[i], def, DynamicsPrecision { maximum_error: 1e-5 })` and clamping to `[0.0, 1.0]`. When `zero_phase` is `true`, `def.frequency` is doubled (`frequency * 2.0`).
+  - **Backward pass** (when `zero_phase && n > 2`): Reverses across the forward trajectory using `def = DynamicsDef { frequency: base_def.frequency * 2.0, damping: base_def.damping, response: 0.0 }`, advancing via analytical `step(DynamicsState { value: fwd[i + 1], velocity: (fwd[i] - fwd[i + 1]) / dt }, state, def, dt)` and `try_stop(..., maximum_error: 1e-5)`.
+  - **Click grid insertion & anchoring**: Inserts exact click timestamps into the sample grid (`insert_click_grid_points`) and blends a smootherstep position correction over `[max(first_t, click.t - click_anchor_window, prev_click_mid), min(last_t, click.t + click_anchor_window, next_click_mid)]` (`anchor_clicks`) so `xy` equals `(click.x, click.y)` at `click.t`.
+- **Pointer press scale (`compute_press_scales`)**:
+  - Piecewise-constant target: `cfg.press_scale` when `t` lies within `[p.t - press_lead, p.t + 0.08]` for any press event `p`, else `1.0`.
+  - On target jump (`delta = target - prev_target != 0.0`), applies `state = kick(state, delta, cfg.press_dynamics)` to inject the `-r * w * delta` velocity impulse, then advances with stationary target `step(DynamicsState { value: target, velocity: 0.0 }, state, cfg.press_dynamics, dt)`, snaps via `try_stop(state, target, cfg.press_dynamics, DynamicsPrecision { maximum_error: 1e-4 })`, and clamps to `[0.4, 1.5]`.
+- **Pointer tilt rotation (`compute_rotations`)**:
+  - Computes continuous target tilt angle `target_deg` from filtered velocity `(vx, vy)` when `speed > 0.02` (`-tilt_max_deg * clamp(speed / 1.5, 0, 1) * clamp((vx - vy) / (speed * sqrt(2)), -1, 1)`), else `0.0`.
+  - Advances via analytical `step(DynamicsState { value: prev_target, velocity: (target_deg - prev_target) / dt }, state, cfg.tilt_dynamics, dt)`, snaps with `try_stop(..., maximum_error: 1e-4)`, and converts degrees to radians.
+- **Camera zoom & focus (`CameraTrack::build`)**:
+  - Groups clicks (with `t <= duration`) into temporal groups separated by at most `cluster_gap`, creating zoom clips over `[max(0, first_t - 0.30), min(duration, last_t + zoom_hold)]` (clamped to not overlap the previous clip and skipped if `end <= start + 0.01`). Within each clip, greedily partitions clicks into spatial clusters of bounding span `<= (0.50 / zoom_scale, 0.70 / zoom_scale)` and switches focus `0.25s` before the next spatial cluster's `first_t` (with `0.35s` pre-clip focus pre-aim at zoom `1.0`).
+  - Evaluates piecewise-constant targets `(zoom, focus_x, focus_y)` across the `240` Hz grid. Whenever a target component changes (`dz != 0.0`, `dx != 0.0`, `dy != 0.0`), applies `kick(state, delta, cfg.camera_dynamics)`, advances with stationary target `step(DynamicsState { value: target, velocity: 0.0 }, state, cfg.camera_dynamics, step_dt)`, and snaps with `try_stop(..., DynamicsPrecision { maximum_error: 1e-5 })`.
 
 ## Configuration Schema (`--config`)
 
@@ -233,6 +262,7 @@ Present under `"camera"` in `trace` and `frame` output:
 
 ### `frame` Summary (`stdout`)
 
+Single timestamp (`--at <t>`):
 ```json
 {
   "t": 0.0,
@@ -241,6 +271,27 @@ Present under `"camera"` in `trace` and `frame` output:
   "height": 1080,
   "pointer": { ... },
   "camera": { ... }
+}
+```
+
+Multiple timestamps (`--at <t1,t2,...>` or repeated `--at`):
+```json
+{
+  "width": 1300,
+  "height": 376,
+  "cols": 4,
+  "rows": 2,
+  "tile_width": 320,
+  "tile_height": 180,
+  "out": "path/to/grid.png",
+  "frames": [
+    {
+      "index": 0,
+      "t": 0.0,
+      "pointer": { ... },
+      "camera": { ... }
+    }
+  ]
 }
 ```
 
@@ -257,10 +308,23 @@ Present under `"camera"` in `trace` and `frame` output:
 }
 ```
 
+## Public Library Exports (`src/lib.rs`)
+
+Public modules: `camera`, `model`, `render`, `synthesize`, `track`, `video`, plus re-exported crate `dynamics`.
+
+Crate-root (`stylus::*`) re-exports:
+- **`dynamics` (3-atom second-order dynamics)**: `DynamicsDef`, `DynamicsPrecision`, `DynamicsState`, `kick`, `step`, `try_stop` (and crate module `dynamics`).
+- **`camera`**: `CameraFrame`, `CameraTrack`, `place_viewport`.
+- **`model`**: `CameraConfig`, `CoordSpace`, `CursorShape`, `MotionConfig`, `PointerEvent`, `PointerKind`, `StylusConfig`, `TargetBox`, `normalize_and_validate_events`, `parse_events`, `validate_config`.
+- **`render`**: `blank_canvas`, `compose_frame_grid`, `composite_frame`, `crop_and_scale_rgba`.
+- **`synthesize`**: `synthesize_discrete_moves`.
+- **`track`**: `PointerFrame`, `PointerTrack`.
+- **`video`**: `RenderSummary`, `VideoInfo`, `VideoSource`, `extract_video_frame`, `probe_video`, `render_video_stream`.
+
 ## Exit Codes
 
 | Code | Meaning |
 |---|---|
 | `0` | Success (including `validate` on valid input) |
 | `1` | `validate` only: event validation failed (`t < 0`, non-finite values, out-of-range coordinates, invalid `target_box`, missing `--width`/`--height` for `pixels`, or only one of `--width`/`--height` supplied) |
-| `2` | CLI argument parse error; I/O failure; reading `stdin` (`-`) more than once; invalid JSON or unknown fields in events/config; invalid config values; invalid flags (`--duration`, `--fps`, `--at`, `--blank`, unpaired `--width`/`--height` on `trace`/`frame`/`render`, missing/conflicting `--in`/`--blank`, missing `--duration` on `render --blank`); `ffprobe`/`ffmpeg` failure |
+| `2` | CLI argument parse error; I/O failure; reading `stdin` (`-`) more than once; invalid JSON or unknown fields in events/config; invalid config values; invalid flags (`--duration`, `--fps`, `--at`, `--cols < 1` or `--tile-width < 16` when `at.len() > 1`, `--blank`, unpaired `--width`/`--height` on `trace`/`frame`/`render`, missing/conflicting `--in`/`--blank`, missing `--duration` on `render --blank`); `ffprobe`/`ffmpeg` failure |

@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use stylus::{
     CameraTrack, CoordSpace, PointerEvent, PointerTrack, StylusConfig, VideoSource, blank_canvas,
-    composite_frame, extract_video_frame, normalize_and_validate_events, parse_events,
-    probe_video, render_video_stream, validate_config,
+    compose_frame_grid, composite_frame, extract_video_frame, normalize_and_validate_events,
+    parse_events, probe_video, render_video_stream, validate_config,
 };
 
 #[derive(Parser)]
@@ -70,8 +70,14 @@ enum Cmd {
     },
     Frame {
         events: PathBuf,
-        #[arg(long, allow_negative_numbers = true)]
-        at: f64,
+        #[arg(
+            long,
+            value_delimiter = ',',
+            num_args = 1..,
+            required = true,
+            allow_negative_numbers = true
+        )]
+        at: Vec<f64>,
         #[arg(long)]
         out: PathBuf,
         #[arg(long = "in", conflicts_with = "blank")]
@@ -82,6 +88,10 @@ enum Cmd {
         duration: Option<f64>,
         #[arg(long, default_value_t = 60.0, allow_negative_numbers = true)]
         fps: f64,
+        #[arg(long, default_value_t = 4)]
+        cols: u32,
+        #[arg(long, default_value_t = 320)]
+        tile_width: u32,
         #[command(flatten)]
         tuning: CommonTuningArgs,
     },
@@ -290,30 +300,36 @@ fn run(cli: Cli) -> Result<u8> {
             blank,
             duration,
             fps,
+            cols,
+            tile_width,
             tuning,
         } => {
-            if !at.is_finite() || at < 0.0 {
+            if at.is_empty() || at.iter().any(|t| !t.is_finite() || *t < 0.0) {
                 bail!("--at must be finite and >= 0");
             }
             if !fps.is_finite() || fps <= 0.0 {
                 bail!("--fps must be finite and > 0");
             }
+            if at.len() > 1 && (cols == 0 || tile_width < 16) {
+                bail!("--cols must be >= 1 and --tile-width must be >= 16");
+            }
             if matches!((tuning.width, tuning.height), (Some(_), None) | (None, Some(_))) {
                 bail!("--width and --height must both be provided");
             }
             let cfg = load_and_apply_config(&mut reader, &tuning)?;
+            let max_at = at.iter().copied().fold(0.0_f64, f64::max);
 
-            let (src_w, src_h, raw_rgba, src_duration, in_path_opt) =
+            let (src_w, src_h, src_duration, in_video_opt, blank_rgba_opt) =
                 match (input_video, blank) {
                     (Some(v_path), None) => {
                         let info = probe_video(&v_path)?;
-                        let seek_t = if info.duration > 0.002 {
-                            at.min(info.duration - 0.001).max(0.0)
-                        } else {
-                            at
-                        };
-                        let buf = extract_video_frame(&v_path, seek_t, &info)?;
-                        (info.width, info.height, buf, info.duration.max(at), Some(v_path))
+                        (
+                            info.width,
+                            info.height,
+                            info.duration.max(max_at),
+                            Some((v_path, info)),
+                            None,
+                        )
                     }
                     (None, Some(blank_spec)) => {
                         let (w, h) = parse_dimensions(&blank_spec)?;
@@ -324,9 +340,9 @@ fn run(cli: Cli) -> Result<u8> {
                                 }
                                 d
                             }
-                            None => (at + 1.0).max(1.0),
+                            None => (max_at + 1.0).max(1.0),
                         };
-                        (w, h, blank_canvas(w, h), d, None)
+                        (w, h, d, None, Some(blank_canvas(w, h)))
                     }
                     _ => bail!("frame requires exactly one of --in <video> or --blank <WxH>"),
                 };
@@ -334,7 +350,7 @@ fn run(cli: Cli) -> Result<u8> {
             let dims = resolve_dims(tuning.width, tuning.height, Some((src_w, src_h)));
             let norm = read_and_prepare_events(&mut reader, &events, tuning.coords, dims)?;
             let last_ev_t = norm.last().map_or(0.0, |e| e.t);
-            let track_duration = if in_path_opt.is_some() || duration.is_some() {
+            let track_duration = if in_video_opt.is_some() || duration.is_some() {
                 src_duration
             } else {
                 src_duration.max(last_ev_t + 0.5)
@@ -342,38 +358,121 @@ fn run(cli: Cli) -> Result<u8> {
 
             let pointer_track = PointerTrack::build(&norm, track_duration, &cfg.motion);
             let camera_track = CameraTrack::build(&norm, track_duration, &cfg.camera);
-            let tc = at.min(track_duration);
-            let pf = pointer_track.evaluate(tc);
-            let cf = camera_track.evaluate(tc);
 
-            let pixmap = composite_frame(
-                &raw_rgba,
-                src_w,
-                src_h,
-                src_w,
-                src_h,
-                pf.as_ref(),
-                &cf,
-                &cfg.motion,
-                fps,
-            );
             if let Some(parent) = out.parent()
                 && !parent.as_os_str().is_empty()
             {
                 fs::create_dir_all(parent)
                     .with_context(|| format!("create parent dir {}", parent.display()))?;
             }
-            pixmap
-                .save_png(&out)
+
+            if at.len() == 1 {
+                let req_t = at[0];
+                let raw_rgba = if let Some((v_path, info)) = &in_video_opt {
+                    let seek_t = if info.duration > 0.002 {
+                        req_t.min(info.duration - 0.001).max(0.0)
+                    } else {
+                        req_t
+                    };
+                    extract_video_frame(v_path, seek_t, info)?
+                } else {
+                    blank_rgba_opt.unwrap()
+                };
+                let tc = req_t.min(track_duration);
+                let pf = pointer_track.evaluate(tc);
+                let cf = camera_track.evaluate(tc);
+
+                let pixmap = composite_frame(
+                    &raw_rgba,
+                    src_w,
+                    src_h,
+                    src_w,
+                    src_h,
+                    pf.as_ref(),
+                    &cf,
+                    &cfg.motion,
+                    fps,
+                );
+                pixmap
+                    .save_png(&out)
+                    .with_context(|| format!("save PNG {}", out.display()))?;
+
+                let summary = json!({
+                    "t": tc,
+                    "out": out,
+                    "width": src_w,
+                    "height": src_h,
+                    "pointer": pf,
+                    "camera": cf,
+                });
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+                return Ok(0);
+            }
+
+            let tile_w = tile_width;
+            let tile_h = ((tile_w as f64 * src_h as f64 / src_w as f64).round() as u32).max(16);
+            let mut tiles = Vec::with_capacity(at.len());
+            let mut frames_meta = Vec::with_capacity(at.len());
+
+            for (index, &req_t) in at.iter().enumerate() {
+                let tc = req_t.min(track_duration);
+                let pf = pointer_track.evaluate(tc);
+                let cf = camera_track.evaluate(tc);
+                let tile = if let Some((v_path, info)) = &in_video_opt {
+                    let seek_t = if info.duration > 0.002 {
+                        req_t.min(info.duration - 0.001).max(0.0)
+                    } else {
+                        req_t
+                    };
+                    let buf = extract_video_frame(v_path, seek_t, info)?;
+                    composite_frame(
+                        &buf,
+                        src_w,
+                        src_h,
+                        tile_w,
+                        tile_h,
+                        pf.as_ref(),
+                        &cf,
+                        &cfg.motion,
+                        fps,
+                    )
+                } else {
+                    let buf = blank_rgba_opt.as_ref().unwrap();
+                    composite_frame(
+                        buf,
+                        src_w,
+                        src_h,
+                        tile_w,
+                        tile_h,
+                        pf.as_ref(),
+                        &cf,
+                        &cfg.motion,
+                        fps,
+                    )
+                };
+                tiles.push(tile);
+                frames_meta.push(json!({
+                    "index": index,
+                    "t": tc,
+                    "pointer": pf,
+                    "camera": cf,
+                }));
+            }
+
+            let (grid, actual_cols, rows) = compose_frame_grid(&tiles, cols, tile_w, tile_h)
+                .context("compose frame grid")?;
+            grid.save_png(&out)
                 .with_context(|| format!("save PNG {}", out.display()))?;
 
             let summary = json!({
-                "t": tc,
+                "width": grid.width(),
+                "height": grid.height(),
+                "cols": actual_cols,
+                "rows": rows,
+                "tile_width": tile_w,
+                "tile_height": tile_h,
                 "out": out,
-                "width": src_w,
-                "height": src_h,
-                "pointer": pf,
-                "camera": cf,
+                "frames": frames_meta,
             });
             println!("{}", serde_json::to_string_pretty(&summary)?);
             Ok(0)

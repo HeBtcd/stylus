@@ -152,7 +152,7 @@ dependencies = [
 [[package]]
 name = "dynamics"
 version = "0.0.0"
-source = "git+https://github.com/HeBtcd/dynamics.git#8420f1ac00cd104508a4a79372217f2bf933ce57"
+source = "git+https://github.com/HeBtcd/dynamics.git#da06df17ee814e87f9078fe3918b7a9280d570cd"
 dependencies = [
  "serde",
 ]

@@ -1,4 +1,4 @@
-use dynamics::{DynamicsDef, DynamicsPrecision, DynamicsState, step, try_stop};
+use dynamics::{DynamicsDef, DynamicsPrecision, DynamicsState, kick, step, try_stop};
 use crate::model::{CursorShape, MotionConfig, PointerEvent, PointerKind};
 use crate::synthesize::synthesize_discrete_moves;
 use serde::{Deserialize, Serialize};
@@ -166,7 +166,7 @@ fn filter_xy(
 
         sx = step(
             DynamicsState {
-                value: raw[i].0,
+                value: raw[i - 1].0,
                 velocity: vx_in,
             },
             sx,
@@ -175,7 +175,7 @@ fn filter_xy(
         );
         sy = step(
             DynamicsState {
-                value: raw[i].1,
+                value: raw[i - 1].1,
                 velocity: vy_in,
             },
             sy,
@@ -217,7 +217,7 @@ fn filter_xy(
 
         bx = step(
             DynamicsState {
-                value: fwd[i].0,
+                value: fwd[i + 1].0,
                 velocity: vx_in,
             },
             bx,
@@ -226,7 +226,7 @@ fn filter_xy(
         );
         by = step(
             DynamicsState {
-                value: fwd[i].1,
+                value: fwd[i + 1].1,
                 velocity: vy_in,
             },
             by,
@@ -374,11 +374,14 @@ fn compute_press_scales(
     for i in 1..n {
         let dt = (times[i] - times[i - 1]).max(1e-6);
         let target = target_at(times[i]);
-        let vel_in = (target - prev_target) / dt;
+        let delta = target - prev_target;
+        if delta != 0.0 {
+            state = kick(state, delta, cfg.press_dynamics);
+        }
         state = step(
             DynamicsState {
                 value: target,
-                velocity: vel_in,
+                velocity: 0.0,
             },
             state,
             cfg.press_dynamics,
@@ -424,7 +427,7 @@ fn compute_rotations(times: &[f64], xy: &[(f64, f64)], cfg: &MotionConfig) -> Ve
         let vel_in = (target_deg - prev_target) / dt;
         state = step(
             DynamicsState {
-                value: target_deg,
+                value: prev_target,
                 velocity: vel_in,
             },
             state,
