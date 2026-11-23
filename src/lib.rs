@@ -7,12 +7,12 @@ pub mod track;
 pub mod video;
 
 pub use camera::{CameraFrame, CameraTrack, place_viewport};
-pub use dynamics::{DynamicsDef, DynamicsPrecision, DynamicsState, step, try_stop};
+pub use dynamics::{DynamicsDef, DynamicsPrecision, DynamicsState, kick, step, try_stop};
 pub use model::{
     CameraConfig, CoordSpace, CursorShape, MotionConfig, PointerEvent, PointerKind, StylusConfig,
     TargetBox, normalize_and_validate_events, parse_events, validate_config,
 };
-pub use render::{blank_canvas, composite_frame, crop_and_scale_rgba};
+pub use render::{blank_canvas, compose_frame_grid, composite_frame, crop_and_scale_rgba};
 pub use synthesize::synthesize_discrete_moves;
 pub use track::{PointerFrame, PointerTrack};
 pub use video::{

@@ -1347,3 +1347,263 @@ fn trace_and_frame_cursor_shapes_blur_and_zero_duration() {
     );
     assert_eq!(bad_fps.status.code(), Some(2));
 }
+
+#[test]
+fn frame_multi_at_blank_grid_renders_and_verifies_layout_and_pixels() {
+    let dir = TestDir::new("frame_multi_blank");
+    let ev_p = dir.write_file(
+        "events.jsonl",
+        concat!(
+            "{\"t\":0.0,\"x\":0.2,\"y\":0.3,\"kind\":\"move\"}\n",
+            "{\"t\":0.5,\"x\":0.5,\"y\":0.5,\"kind\":\"click\"}\n",
+            "{\"t\":1.1,\"x\":0.8,\"y\":0.7,\"kind\":\"click\"}\n"
+        ),
+    );
+    let out_png = dir.file("grid_blank.png");
+
+    let summary_raw = run_stylus_ok(
+        &[
+            "frame",
+            ev_p.to_str().unwrap(),
+            "--blank",
+            "640x480",
+            "--at",
+            "0.0,0.4,0.5,0.62,1.2",
+            "--cols",
+            "3",
+            "--tile-width",
+            "160",
+            "--no-auto-zoom",
+            "--out",
+            out_png.to_str().unwrap(),
+        ],
+        None,
+    );
+    let summary: Value = serde_json::from_str(&summary_raw).unwrap();
+    let expected_cols = 3u32;
+    let expected_rows = 2u32;
+    let expected_tw = 160u32;
+    let expected_th = 120u32;
+    let expected_w = expected_cols * expected_tw + (expected_cols + 1) * 4;
+    let expected_h = expected_rows * expected_th + (expected_rows + 1) * 4;
+
+    assert_eq!(summary["cols"], expected_cols);
+    assert_eq!(summary["rows"], expected_rows);
+    assert_eq!(summary["tile_width"], expected_tw);
+    assert_eq!(summary["tile_height"], expected_th);
+    assert_eq!(summary["width"], expected_w);
+    assert_eq!(summary["height"], expected_h);
+    assert_eq!(summary["out"].as_str(), out_png.to_str());
+
+    let frames = summary["frames"].as_array().unwrap();
+    assert_eq!(frames.len(), 5);
+    let expected_ts = [0.0, 0.4, 0.5, 0.62, 1.2];
+    for (i, &et) in expected_ts.iter().enumerate() {
+        assert_eq!(frames[i]["index"], i);
+        assert!((frames[i]["t"].as_f64().unwrap() - et).abs() < 1e-9);
+        assert!(frames[i]["pointer"].is_object());
+        assert!(frames[i]["camera"].is_object());
+    }
+    assert!(frames[3]["pointer"]["click_progress"].as_f64().is_some());
+
+    let pm = Pixmap::decode_png(&fs::read(&out_png).unwrap()).unwrap();
+    assert_eq!(pm.width(), expected_w);
+    assert_eq!(pm.height(), expected_h);
+
+    assert_eq!(pixel_rgba(&pm, 0, 0), [15, 19, 26, 255]);
+    assert_eq!(pixel_rgba(&pm, 3, 3), [70, 82, 104, 255]);
+    assert_eq!(pixel_rgba(&pm, 4 + expected_tw, 3), [70, 82, 104, 255]);
+
+    let empty_tile_ox = 4 + 2 * (expected_tw + 4);
+    let empty_tile_oy = 4 + (expected_th + 4);
+    assert_eq!(
+        pixel_rgba(&pm, empty_tile_ox + 10, empty_tile_oy + 10),
+        [15, 19, 26, 255]
+    );
+
+    let tile3_ox = 4;
+    let tile3_oy = 4 + (expected_th + 4);
+    let mut non_bg_pixels = 0usize;
+    let mut peak_white = 0u8;
+    for ty in 0..expected_th {
+        for tx in 0..expected_tw {
+            let px = pixel_rgba(&pm, tile3_ox + tx, tile3_oy + ty);
+            if px != [20, 24, 33, 255] && px != [34, 41, 54, 255] {
+                non_bg_pixels += 1;
+            }
+            peak_white = peak_white.max(px[0].min(px[1]).min(px[2]));
+        }
+    }
+    assert!(
+        non_bg_pixels > 25 && peak_white > 160,
+        "expected rendered cursor/ripple pixels in tile 3, non_bg={non_bg_pixels}, peak_white={peak_white}"
+    );
+}
+
+#[test]
+fn frame_multi_at_in_video_and_cols_clamping() {
+    let dir = TestDir::new("frame_multi_video");
+    let src_mp4 = dir.file("src.mp4");
+    create_solid_mp4(&src_mp4, 320, 240, 24, 1.0, "#108040");
+
+    let ev_p = dir.write_file(
+        "clicks.jsonl",
+        concat!(
+            "{\"t\":0.1,\"x\":0.25,\"y\":0.25,\"kind\":\"move\"}\n",
+            "{\"t\":0.5,\"x\":0.5,\"y\":0.5,\"kind\":\"click\"}\n"
+        ),
+    );
+    let out_png = dir.file("video_grid.png");
+
+    let summary_raw = run_stylus_ok(
+        &[
+            "frame",
+            ev_p.to_str().unwrap(),
+            "--in",
+            src_mp4.to_str().unwrap(),
+            "--at",
+            "0.2,0.55",
+            "--tile-width",
+            "160",
+            "--no-auto-zoom",
+            "--out",
+            out_png.to_str().unwrap(),
+        ],
+        None,
+    );
+    let summary: Value = serde_json::from_str(&summary_raw).unwrap();
+    assert_eq!(summary["cols"], 2);
+    assert_eq!(summary["rows"], 1);
+    assert_eq!(summary["tile_width"], 160);
+    assert_eq!(summary["tile_height"], 120);
+    assert_eq!(summary["width"], 2 * 160 + 3 * 4);
+    assert_eq!(summary["height"], 120 + 2 * 4);
+
+    let frames = summary["frames"].as_array().unwrap();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0]["index"], 0);
+    assert!((frames[0]["t"].as_f64().unwrap() - 0.2).abs() < 1e-9);
+    assert_eq!(frames[1]["index"], 1);
+    assert!((frames[1]["t"].as_f64().unwrap() - 0.55).abs() < 1e-9);
+
+    let pm = Pixmap::decode_png(&fs::read(&out_png).unwrap()).unwrap();
+    assert_eq!(pm.width(), 332);
+    assert_eq!(pm.height(), 128);
+
+    assert_eq!(pixel_rgba(&pm, 0, 0), [15, 19, 26, 255]);
+    assert_eq!(pixel_rgba(&pm, 3, 3), [70, 82, 104, 255]);
+
+    let [bg_r, bg_g, bg_b, bg_a] = pixel_rgba(&pm, 4 + 8, 4 + 8);
+    assert_eq!(bg_a, 255);
+    assert!(
+        bg_g > bg_r.saturating_add(40) && bg_g > bg_b.saturating_add(20),
+        "expected green video background in tile 0 corner, got [{bg_r}, {bg_g}, {bg_b}]"
+    );
+
+    let tile1_ox = 4 + 160 + 4;
+    let tile1_oy = 4;
+    let mut cursor_or_ripple_px = 0usize;
+    for ty in 40..90 {
+        for tx in 60..110 {
+            let [r, g, b, _] = pixel_rgba(&pm, tile1_ox + tx, tile1_oy + ty);
+            if (r > 80 && b > 90) || g < 60 || b > g.saturating_add(15) {
+                cursor_or_ripple_px += 1;
+            }
+        }
+    }
+    assert!(
+        cursor_or_ripple_px > 10,
+        "expected composited cursor/ripple pixels in video grid tile 1, got {cursor_or_ripple_px}"
+    );
+}
+
+#[test]
+fn frame_multi_at_validation_errors_exit_2() {
+    let dir = TestDir::new("frame_multi_errors");
+    let ev_p = dir.write_file(
+        "events.jsonl",
+        "{\"t\":0.1,\"x\":0.5,\"y\":0.5,\"kind\":\"click\"}\n",
+    );
+    let ev_str = ev_p.to_str().unwrap();
+    let out_png = dir.file("err.png");
+    let out_str = out_png.to_str().unwrap();
+
+    let bad_cols = run_stylus(
+        &[
+            "frame",
+            ev_str,
+            "--blank",
+            "320x240",
+            "--at",
+            "0.1,0.2",
+            "--cols",
+            "0",
+            "--out",
+            out_str,
+        ],
+        None,
+    );
+    assert_eq!(bad_cols.status.code(), Some(2));
+
+    let bad_tile_width = run_stylus(
+        &[
+            "frame",
+            ev_str,
+            "--blank",
+            "320x240",
+            "--at",
+            "0.1,0.2",
+            "--tile-width",
+            "8",
+            "--out",
+            out_str,
+        ],
+        None,
+    );
+    assert_eq!(bad_tile_width.status.code(), Some(2));
+
+    let bad_neg_at = run_stylus(
+        &[
+            "frame",
+            ev_str,
+            "--blank",
+            "320x240",
+            "--at",
+            "0.1,-0.2",
+            "--out",
+            out_str,
+        ],
+        None,
+    );
+    assert_eq!(bad_neg_at.status.code(), Some(2));
+
+    let bad_nan_at = run_stylus(
+        &[
+            "frame",
+            ev_str,
+            "--blank",
+            "320x240",
+            "--at",
+            "0.1,NaN",
+            "--out",
+            out_str,
+        ],
+        None,
+    );
+    assert_eq!(bad_nan_at.status.code(), Some(2));
+
+    let bad_inf_at = run_stylus(
+        &[
+            "frame",
+            ev_str,
+            "--blank",
+            "320x240",
+            "--at",
+            "0.1,inf",
+            "--out",
+            out_str,
+        ],
+        None,
+    );
+    assert_eq!(bad_inf_at.status.code(), Some(2));
+}

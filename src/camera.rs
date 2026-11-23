@@ -1,4 +1,4 @@
-use dynamics::{DynamicsPrecision, DynamicsState, step, try_stop};
+use dynamics::{DynamicsPrecision, DynamicsState, kick, step, try_stop};
 use crate::model::{CameraConfig, PointerEvent};
 use serde::{Deserialize, Serialize};
 
@@ -300,14 +300,23 @@ impl CameraTrack {
         for i in 1..grid_t.len() {
             let step_dt = (grid_t[i] - grid_t[i - 1]).max(1e-6);
             let tgt = target_at(&clips, grid_t[i]);
-            let vz = (tgt.0 - prev_t.0) / step_dt;
-            let vx = (tgt.1 - prev_t.1) / step_dt;
-            let vy = (tgt.2 - prev_t.2) / step_dt;
+            let dz = tgt.0 - prev_t.0;
+            let dx = tgt.1 - prev_t.1;
+            let dy = tgt.2 - prev_t.2;
+            if dz != 0.0 {
+                sz = kick(sz, dz, cfg.camera_dynamics);
+            }
+            if dx != 0.0 {
+                sx = kick(sx, dx, cfg.camera_dynamics);
+            }
+            if dy != 0.0 {
+                sy = kick(sy, dy, cfg.camera_dynamics);
+            }
 
             sz = step(
                 DynamicsState {
                     value: tgt.0,
-                    velocity: vz,
+                    velocity: 0.0,
                 },
                 sz,
                 cfg.camera_dynamics,
@@ -316,7 +325,7 @@ impl CameraTrack {
             sx = step(
                 DynamicsState {
                     value: tgt.1,
-                    velocity: vx,
+                    velocity: 0.0,
                 },
                 sx,
                 cfg.camera_dynamics,
@@ -325,7 +334,7 @@ impl CameraTrack {
             sy = step(
                 DynamicsState {
                     value: tgt.2,
-                    velocity: vy,
+                    velocity: 0.0,
                 },
                 sy,
                 cfg.camera_dynamics,

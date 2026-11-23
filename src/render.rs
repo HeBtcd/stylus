@@ -350,3 +350,62 @@ pub fn composite_frame(
 
     pixmap
 }
+
+pub fn compose_frame_grid(
+    tiles: &[Pixmap],
+    cols: u32,
+    tile_w: u32,
+    tile_h: u32,
+) -> Option<(Pixmap, u32, u32)> {
+    if tiles.is_empty() || cols == 0 || tile_w == 0 || tile_h == 0 {
+        return None;
+    }
+    let pad = 4u32;
+    let actual_cols = cols.min(tiles.len() as u32).max(1);
+    let rows = (tiles.len() as u32).div_ceil(actual_cols);
+    let grid_w = actual_cols * tile_w + (actual_cols + 1) * pad;
+    let grid_h = rows * tile_h + (rows + 1) * pad;
+
+    let mut grid = Pixmap::new(grid_w, grid_h)?;
+    grid.fill(Color::from_rgba8(15, 19, 26, 255));
+    let dst = grid.data_mut();
+
+    for (idx, tile) in tiles.iter().enumerate() {
+        let c = (idx as u32) % actual_cols;
+        let r = (idx as u32) / actual_cols;
+        let ox = pad + c * (tile_w + pad);
+        let oy = pad + r * (tile_h + pad);
+
+        let bx0 = ox.saturating_sub(1);
+        let by0 = oy.saturating_sub(1);
+        let bx1 = (ox + tile_w).min(grid_w - 1);
+        let by1 = (oy + tile_h).min(grid_h - 1);
+
+        for by in by0..=by1 {
+            for bx in [bx0, bx1] {
+                let p = ((by * grid_w + bx) * 4) as usize;
+                dst[p..p + 4].copy_from_slice(&[70, 82, 104, 255]);
+            }
+        }
+        for bx in bx0..=bx1 {
+            for by in [by0, by1] {
+                let p = ((by * grid_w + bx) * 4) as usize;
+                dst[p..p + 4].copy_from_slice(&[70, 82, 104, 255]);
+            }
+        }
+
+        let tw = tile.width().min(tile_w);
+        let th = tile.height().min(tile_h);
+        let src = tile.data();
+        let src_stride = tile.width() as usize * 4;
+        let row_bytes = tw as usize * 4;
+
+        for ty in 0..th {
+            let src_off = ty as usize * src_stride;
+            let dst_off = (((oy + ty) * grid_w + ox) * 4) as usize;
+            dst[dst_off..dst_off + row_bytes].copy_from_slice(&src[src_off..src_off + row_bytes]);
+        }
+    }
+
+    Some((grid, actual_cols, rows))
+}
