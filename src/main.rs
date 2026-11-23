@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use stylus::{
     CameraTrack, CoordSpace, PointerEvent, PointerTrack, StylusConfig, VideoSource, blank_canvas,
-    compose_frame_grid, composite_frame, extract_video_frame, normalize_and_validate_events,
-    parse_events, probe_video, render_video_stream, validate_config,
+    collect_frame_sequence, compose_frame_grid, composite_frame, extract_video_frame,
+    load_png_rgba, normalize_and_validate_events, parse_events, probe_video, render_video_stream,
+    validate_config,
 };
 
 #[derive(Parser)]
@@ -80,10 +81,14 @@ enum Cmd {
         at: Vec<f64>,
         #[arg(long)]
         out: PathBuf,
-        #[arg(long = "in", conflicts_with = "blank")]
+        #[arg(long = "in", conflicts_with_all = ["blank", "frames"])]
         input_video: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "frames")]
         blank: Option<String>,
+        #[arg(long)]
+        frames: Option<PathBuf>,
+        #[arg(long, default_value_t = 0.5, allow_negative_numbers = true)]
+        step_duration: f64,
         #[arg(long, allow_negative_numbers = true)]
         duration: Option<f64>,
         #[arg(long, default_value_t = 60.0, allow_negative_numbers = true)]
@@ -99,10 +104,14 @@ enum Cmd {
         events: PathBuf,
         #[arg(long)]
         out: PathBuf,
-        #[arg(long = "in", conflicts_with = "blank")]
+        #[arg(long = "in", conflicts_with_all = ["blank", "frames"])]
         input_video: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "frames")]
         blank: Option<String>,
+        #[arg(long)]
+        frames: Option<PathBuf>,
+        #[arg(long, default_value_t = 0.5, allow_negative_numbers = true)]
+        step_duration: f64,
         #[arg(long, allow_negative_numbers = true)]
         duration: Option<f64>,
         #[arg(long, allow_negative_numbers = true)]
@@ -298,6 +307,8 @@ fn run(cli: Cli) -> Result<u8> {
             out,
             input_video,
             blank,
+            frames,
+            step_duration,
             duration,
             fps,
             cols,
@@ -310,6 +321,9 @@ fn run(cli: Cli) -> Result<u8> {
             if !fps.is_finite() || fps <= 0.0 {
                 bail!("--fps must be finite and > 0");
             }
+            if !step_duration.is_finite() || step_duration <= 0.0 {
+                bail!("--step-duration must be finite and > 0");
+            }
             if at.len() > 1 && (cols == 0 || tile_width < 16) {
                 bail!("--cols must be >= 1 and --tile-width must be >= 16");
             }
@@ -319,19 +333,31 @@ fn run(cli: Cli) -> Result<u8> {
             let cfg = load_and_apply_config(&mut reader, &tuning)?;
             let max_at = at.iter().copied().fold(0.0_f64, f64::max);
 
-            let (src_w, src_h, src_duration, in_video_opt, blank_rgba_opt) =
-                match (input_video, blank) {
-                    (Some(v_path), None) => {
+            enum FrameSource {
+                Video(PathBuf, stylus::VideoInfo),
+                Frames(Vec<PathBuf>, f64),
+                Blank(Vec<u8>),
+            }
+
+            let (src_w, src_h, src_duration, frame_src, has_explicit_src_dur) =
+                match (input_video, blank, frames) {
+                    (Some(v_path), None, None) => {
                         let info = probe_video(&v_path)?;
                         (
                             info.width,
                             info.height,
                             info.duration.max(max_at),
-                            Some((v_path, info)),
-                            None,
+                            FrameSource::Video(v_path, info),
+                            true,
                         )
                     }
-                    (None, Some(blank_spec)) => {
+                    (None, None, Some(frames_dir)) => {
+                        let (paths, w, h) = collect_frame_sequence(&frames_dir)?;
+                        let seq_dur = paths.len() as f64 * step_duration;
+                        let d = duration.unwrap_or(seq_dur).max(max_at);
+                        (w, h, d, FrameSource::Frames(paths, step_duration), true)
+                    }
+                    (None, Some(blank_spec), None) => {
                         let (w, h) = parse_dimensions(&blank_spec)?;
                         let d = match duration {
                             Some(d) => {
@@ -342,15 +368,17 @@ fn run(cli: Cli) -> Result<u8> {
                             }
                             None => (max_at + 1.0).max(1.0),
                         };
-                        (w, h, d, None, Some(blank_canvas(w, h)))
+                        (w, h, d, FrameSource::Blank(blank_canvas(w, h)), duration.is_some())
                     }
-                    _ => bail!("frame requires exactly one of --in <video> or --blank <WxH>"),
+                    _ => bail!(
+                        "frame requires exactly one of --in <video>, --frames <dir>, or --blank <WxH>"
+                    ),
                 };
 
             let dims = resolve_dims(tuning.width, tuning.height, Some((src_w, src_h)));
             let norm = read_and_prepare_events(&mut reader, &events, tuning.coords, dims)?;
             let last_ev_t = norm.last().map_or(0.0, |e| e.t);
-            let track_duration = if in_video_opt.is_some() || duration.is_some() {
+            let track_duration = if has_explicit_src_dur {
                 src_duration
             } else {
                 src_duration.max(last_ev_t + 0.5)
@@ -368,15 +396,20 @@ fn run(cli: Cli) -> Result<u8> {
 
             if at.len() == 1 {
                 let req_t = at[0];
-                let raw_rgba = if let Some((v_path, info)) = &in_video_opt {
-                    let seek_t = if info.duration > 0.002 {
-                        req_t.min(info.duration - 0.001).max(0.0)
-                    } else {
-                        req_t
-                    };
-                    extract_video_frame(v_path, seek_t, info)?
-                } else {
-                    blank_rgba_opt.unwrap()
+                let raw_rgba = match &frame_src {
+                    FrameSource::Video(v_path, info) => {
+                        let seek_t = if info.duration > 0.002 {
+                            req_t.min(info.duration - 0.001).max(0.0)
+                        } else {
+                            req_t
+                        };
+                        extract_video_frame(v_path, seek_t, info)?
+                    }
+                    FrameSource::Frames(paths, sd) => {
+                        let fidx = ((req_t / sd).floor().max(0.0) as usize).min(paths.len() - 1);
+                        load_png_rgba(&paths[fidx], src_w, src_h)?
+                    }
+                    FrameSource::Blank(buf) => buf.clone(),
                 };
                 let tc = req_t.min(track_duration);
                 let pf = pointer_track.evaluate(tc);
@@ -418,38 +451,32 @@ fn run(cli: Cli) -> Result<u8> {
                 let tc = req_t.min(track_duration);
                 let pf = pointer_track.evaluate(tc);
                 let cf = camera_track.evaluate(tc);
-                let tile = if let Some((v_path, info)) = &in_video_opt {
-                    let seek_t = if info.duration > 0.002 {
-                        req_t.min(info.duration - 0.001).max(0.0)
-                    } else {
-                        req_t
-                    };
-                    let buf = extract_video_frame(v_path, seek_t, info)?;
-                    composite_frame(
-                        &buf,
-                        src_w,
-                        src_h,
-                        tile_w,
-                        tile_h,
-                        pf.as_ref(),
-                        &cf,
-                        &cfg.motion,
-                        fps,
-                    )
-                } else {
-                    let buf = blank_rgba_opt.as_ref().unwrap();
-                    composite_frame(
-                        buf,
-                        src_w,
-                        src_h,
-                        tile_w,
-                        tile_h,
-                        pf.as_ref(),
-                        &cf,
-                        &cfg.motion,
-                        fps,
-                    )
+                let buf = match &frame_src {
+                    FrameSource::Video(v_path, info) => {
+                        let seek_t = if info.duration > 0.002 {
+                            req_t.min(info.duration - 0.001).max(0.0)
+                        } else {
+                            req_t
+                        };
+                        extract_video_frame(v_path, seek_t, info)?
+                    }
+                    FrameSource::Frames(paths, sd) => {
+                        let fidx = ((req_t / sd).floor().max(0.0) as usize).min(paths.len() - 1);
+                        load_png_rgba(&paths[fidx], src_w, src_h)?
+                    }
+                    FrameSource::Blank(b) => b.clone(),
                 };
+                let tile = composite_frame(
+                    &buf,
+                    src_w,
+                    src_h,
+                    tile_w,
+                    tile_h,
+                    pf.as_ref(),
+                    &cf,
+                    &cfg.motion,
+                    fps,
+                );
                 tiles.push(tile);
                 frames_meta.push(json!({
                     "index": index,
@@ -482,6 +509,8 @@ fn run(cli: Cli) -> Result<u8> {
             out,
             input_video,
             blank,
+            frames,
+            step_duration,
             duration,
             fps,
             tuning,
@@ -490,6 +519,9 @@ fn run(cli: Cli) -> Result<u8> {
                 && (!f.is_finite() || f <= 0.0)
             {
                 bail!("--fps must be finite and > 0");
+            }
+            if !step_duration.is_finite() || step_duration <= 0.0 {
+                bail!("--step-duration must be finite and > 0");
             }
             if matches!((tuning.width, tuning.height), (Some(_), None) | (None, Some(_))) {
                 bail!("--width and --height must both be provided");
@@ -504,6 +536,13 @@ fn run(cli: Cli) -> Result<u8> {
                     fps: f64,
                     dur: f64,
                 },
+                Frames {
+                    paths: Vec<PathBuf>,
+                    w: u32,
+                    h: u32,
+                    step_duration: f64,
+                    dur: f64,
+                },
                 Blank {
                     w: u32,
                     h: u32,
@@ -511,8 +550,8 @@ fn run(cli: Cli) -> Result<u8> {
                 },
             }
 
-            let owned = match (input_video, blank) {
-                (Some(v_path), None) => {
+            let owned = match (input_video, blank, frames) {
+                (Some(v_path), None, None) => {
                     let info = probe_video(&v_path)?;
                     OwnedSource::Video {
                         path: v_path,
@@ -522,7 +561,22 @@ fn run(cli: Cli) -> Result<u8> {
                         dur: info.duration,
                     }
                 }
-                (None, Some(blank_spec)) => {
+                (None, None, Some(frames_dir)) => {
+                    let (paths, w, h) = collect_frame_sequence(&frames_dir)?;
+                    let seq_dur = paths.len() as f64 * step_duration;
+                    let d = duration.unwrap_or(seq_dur);
+                    if !d.is_finite() || d <= 0.0 {
+                        bail!("--duration must be finite and > 0");
+                    }
+                    OwnedSource::Frames {
+                        paths,
+                        w,
+                        h,
+                        step_duration,
+                        dur: d,
+                    }
+                }
+                (None, Some(blank_spec), None) => {
                     let (w, h) = parse_dimensions(&blank_spec)?;
                     let d = duration
                         .context("--blank requires --duration <sec> for render")?;
@@ -531,13 +585,16 @@ fn run(cli: Cli) -> Result<u8> {
                     }
                     OwnedSource::Blank { w, h, dur: d }
                 }
-                _ => bail!("render requires exactly one of --in <video> or --blank <WxH>"),
+                _ => bail!(
+                    "render requires exactly one of --in <video>, --frames <dir>, or --blank <WxH>"
+                ),
             };
 
             let (src_w, src_h, src_fps, src_dur) = match &owned {
                 OwnedSource::Video {
                     w, h, fps, dur, ..
                 } => (*w, *h, *fps, *dur),
+                OwnedSource::Frames { w, h, dur, .. } => (*w, *h, 60.0, *dur),
                 OwnedSource::Blank { w, h, dur } => (*w, *h, 60.0, *dur),
             };
 
@@ -548,6 +605,14 @@ fn run(cli: Cli) -> Result<u8> {
 
             let src_ref = match &owned {
                 OwnedSource::Video { path, .. } => VideoSource::Video(path.as_path()),
+                OwnedSource::Frames {
+                    paths,
+                    step_duration,
+                    ..
+                } => VideoSource::Frames {
+                    paths: paths.as_slice(),
+                    step_duration: *step_duration,
+                },
                 OwnedSource::Blank { w, h, dur } => VideoSource::Blank {
                     width: *w,
                     height: *h,

@@ -29,11 +29,51 @@ pub struct RenderSummary {
 
 pub enum VideoSource<'a> {
     Video(&'a Path),
+    Frames {
+        paths: &'a [PathBuf],
+        step_duration: f64,
+    },
     Blank {
         width: u32,
         height: u32,
         duration: f64,
     },
+}
+
+pub fn collect_frame_sequence(dir: &Path) -> Result<(Vec<PathBuf>, u32, u32)> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
+        .with_context(|| format!("read frames dir {}", dir.display()))?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+        })
+        .collect();
+    paths.sort();
+    let first = paths
+        .first()
+        .with_context(|| format!("no PNG frames found in {}", dir.display()))?;
+    let pm = tiny_skia::Pixmap::load_png(first)
+        .with_context(|| format!("decode PNG frame {}", first.display()))?;
+    Ok((paths, pm.width(), pm.height()))
+}
+
+pub fn load_png_rgba(path: &Path, expected_w: u32, expected_h: u32) -> Result<Vec<u8>> {
+    let pm = tiny_skia::Pixmap::load_png(path)
+        .with_context(|| format!("decode PNG frame {}", path.display()))?;
+    if pm.width() != expected_w || pm.height() != expected_h {
+        bail!(
+            "frame {} has dimensions {}x{}, expected {}x{}",
+            path.display(),
+            pm.width(),
+            pm.height(),
+            expected_w,
+            expected_h
+        );
+    }
+    Ok(pm.take())
 }
 
 fn parse_rate(raw: &str) -> Option<f64> {
@@ -261,7 +301,7 @@ pub fn render_video_stream(
 
     let audio_src = match source {
         VideoSource::Video(p) => Some(p),
-        VideoSource::Blank { .. } => None,
+        VideoSource::Frames { .. } | VideoSource::Blank { .. } => None,
     };
 
     let mut encoder = spawn_encoder(out_path, dst_w, dst_h, fps, audio_src)?;
@@ -320,6 +360,39 @@ pub fn render_video_stream(
                 drop(enc_stdin);
                 let _ = encoder.wait();
                 bail!("ffmpeg decoder failed: {}", err.trim());
+            }
+        }
+        VideoSource::Frames {
+            paths,
+            step_duration,
+        } => {
+            let total = (duration * fps).round().max(1.0) as usize;
+            let mut cached_idx: Option<usize> = None;
+            let mut cached_buf: Vec<u8> = Vec::new();
+            for idx in 0..total {
+                let t = idx as f64 / fps;
+                let frame_idx = ((t / step_duration).floor().max(0.0) as usize).min(paths.len() - 1);
+                if cached_idx != Some(frame_idx) {
+                    cached_buf = load_png_rgba(&paths[frame_idx], src_w, src_h)?;
+                    cached_idx = Some(frame_idx);
+                }
+                let pf = pointer_track.evaluate(t);
+                let cf = camera_track.evaluate(t);
+                let pixmap = composite_frame(
+                    &cached_buf,
+                    src_w,
+                    src_h,
+                    dst_w,
+                    dst_h,
+                    pf.as_ref(),
+                    &cf,
+                    motion,
+                    fps,
+                );
+                enc_stdin
+                    .write_all(pixmap.data())
+                    .context("write composited frame to ffmpeg encoder")?;
+                frames_written += 1;
             }
         }
         VideoSource::Blank {

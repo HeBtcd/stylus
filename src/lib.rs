@@ -16,5 +16,6 @@ pub use render::{blank_canvas, compose_frame_grid, composite_frame, crop_and_sca
 pub use synthesize::synthesize_discrete_moves;
 pub use track::{PointerFrame, PointerTrack};
 pub use video::{
-    RenderSummary, VideoInfo, VideoSource, extract_video_frame, probe_video, render_video_stream,
+    RenderSummary, VideoInfo, VideoSource, collect_frame_sequence, extract_video_frame,
+    load_png_rgba, probe_video, render_video_stream,
 };
