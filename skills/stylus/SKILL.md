@@ -10,7 +10,7 @@ Operational reference for the `stylus` CLI and library crate.
 ## Workflow
 
 1. Validate event syntax and coordinates with `stylus validate`.
-2. Inspect numeric pointer/camera trajectories with `stylus trace`, or inspect single/multi-timestamp frames with `stylus frame --blank <WxH>` (no `ffmpeg` required) or `stylus frame --in <video>`.
+2. Inspect numeric pointer/camera trajectories with `stylus trace`, or inspect single/multi-timestamp frames with `stylus frame --blank <WxH>`, `stylus frame --frames <dir>` (no `ffmpeg` required), or `stylus frame --in <video>`.
 3. Render final video with `stylus render`.
 
 ## CLI Subcommands
@@ -18,9 +18,9 @@ Operational reference for the `stylus` CLI and library crate.
 `<EVENTS>` is required on every subcommand. Passing `-` reads events from `stdin`. Passing `-` to `--config` reads configuration JSON from `stdin`. `stdin` (`-`) may be read at most once per invocation.
 
 External binary requirements:
-- `validate`, `trace`, and `frame --blank` run standalone without external tools.
+- `validate`, `trace`, `frame --blank`, and `frame --frames` run standalone without external tools.
 - `frame --in` and `render --in` invoke `ffprobe` and `ffmpeg`.
-- `render --blank` invokes `ffmpeg`.
+- `render --blank` and `render --frames` invoke `ffmpeg`.
 
 ### `validate`
 
@@ -64,16 +64,19 @@ stylus frame [OPTIONS] --at <AT>... --out <OUT> <EVENTS>
 |---|---|---|---|
 | `--at` | `f64` list (required) | — | One or more finite timestamps `>= 0` (comma-separated `--at <t1,t2,...>` or repeated `--at <t>`); each `req_t` is evaluated at `tc = req_t.min(track_duration)` |
 | `--out` | `Path` (required) | — | Output PNG path; parent directories created if needed |
-| `--in` | `Path` | — | Source video (conflicts with `--blank`) |
-| `--blank` | `<WIDTH>x<HEIGHT>` | — | Case-insensitive `x`; positive `u32` dimensions; dark `#141821` canvas with `#222936` `64` px grid (conflicts with `--in`) |
-| `--duration` | `f64` | — | With `--blank`: finite, `> 0`; if omitted with `--blank`, uses `max(max_at + 1.0, 1.0, last_event_t + 0.5)` where `max_at` is the maximum requested `--at`. Ignored with `--in` |
+| `--in` | `Path` | — | Source video (conflicts with `--blank` and `--frames`) |
+| `--blank` | `<WIDTH>x<HEIGHT>` | — | Case-insensitive `x`; positive `u32` dimensions; dark `#141821` canvas with `#222936` `64` px grid (conflicts with `--in` and `--frames`) |
+| `--frames` | `Path` | — | Directory of `.png` frames (case-insensitive extension, sorted lexicographically); dimensions probed from first PNG (conflicts with `--in` and `--blank`) |
+| `--step-duration` | `f64` | `0.5` | Finite, `> 0`; seconds per frame when `--frames` is used |
+| `--duration` | `f64` | — | With `--blank`: finite, `> 0`; if omitted with `--blank`, uses `max(max_at + 1.0, 1.0, last_event_t + 0.5)` where `max_at` is the maximum requested `--at`. With `--frames`: overrides `paths.len() * step_duration` before `.max(max_at)`. Ignored with `--in` |
 | `--fps` | `f64` | `60` | Finite, `> 0`; scales per-frame velocity for motion blur |
 | `--cols` | `u32` | `4` | Grid column cap when multiple `--at` timestamps are supplied; must be `>= 1` when `at.len() > 1` |
 | `--tile-width` | `u32` | `320` | Tile width in pixels when multiple `--at` timestamps are supplied; must be `>= 16` when `at.len() > 1` |
-| Common tuning flags | see below | — | If `--width`/`--height` are omitted, `--coords pixels` falls back to source/blank dimensions |
+| Common tuning flags | see below | — | If `--width`/`--height` are omitted, `--coords pixels` falls back to source/frames/blank dimensions |
 
-- Requires exactly one of `--in` or `--blank`.
+- Requires exactly one of `--in`, `--frames`, or `--blank`.
 - With `--in`, probes source video and sets `track_duration = info.duration.max(max_at)`. For each requested timestamp `req_t`, extracts the video frame at `req_t.min(info.duration - 0.001).max(0.0)` when `info.duration > 0.002` (else `req_t`).
+- With `--frames`, sets `track_duration = duration.unwrap_or(paths.len() * step_duration).max(max_at)`. For each requested timestamp `req_t`, selects PNG index `floor(req_t / step_duration).max(0).min(paths.len() - 1)` and verifies its dimensions match the first frame.
 - **Single-timestamp mode** (`--at <t>`, `at.len() == 1`):
   - Composites a full-size (`src_w x src_h`) PNG and writes it to `--out`.
   - Prints pretty-printed single-frame JSON summary to `stdout`.
@@ -92,17 +95,20 @@ stylus render [OPTIONS] --out <OUT> <EVENTS>
 | Flag | Type / Values | Default | Notes |
 |---|---|---|---|
 | `--out` | `Path` (required) | — | Output video path; parent directories created if needed |
-| `--in` | `Path` | — | Source video (conflicts with `--blank`); preserves optional audio stream |
-| `--blank` | `<WIDTH>x<HEIGHT>` | — | Case-insensitive `x`; positive `u32` dimensions (conflicts with `--in`) |
-| `--duration` | `f64` | — | Required when `--blank` is used; finite, `> 0` |
-| `--fps` | `f64` | source fps / `60` | Finite, `> 0`; defaults to probed `avg_frame_rate` (or `r_frame_rate`, fallback `60.0`) for `--in`, or `60.0` for `--blank` |
-| Common tuning flags | see below | — | If `--width`/`--height` are omitted, `--coords pixels` falls back to source/blank dimensions |
+| `--in` | `Path` | — | Source video (conflicts with `--blank` and `--frames`); preserves optional audio stream |
+| `--blank` | `<WIDTH>x<HEIGHT>` | — | Case-insensitive `x`; positive `u32` dimensions (conflicts with `--in` and `--frames`) |
+| `--frames` | `Path` | — | Directory of `.png` frames (case-insensitive extension, sorted lexicographically); dimensions probed from first PNG (conflicts with `--in` and `--blank`) |
+| `--step-duration` | `f64` | `0.5` | Finite, `> 0`; seconds per frame when `--frames` is used |
+| `--duration` | `f64` | — | Required when `--blank` is used; optional with `--frames` (defaults to `paths.len() * step_duration`). Finite, `> 0` for `--blank` and `--frames`; ignored with `--in` |
+| `--fps` | `f64` | source fps / `60` | Finite, `> 0`; defaults to probed `avg_frame_rate` (or `r_frame_rate`, fallback `60.0`) for `--in`, or `60.0` for `--blank` and `--frames` |
+| Common tuning flags | see below | — | If `--width`/`--height` are omitted, `--coords pixels` falls back to source/frames/blank dimensions |
 
-- Requires exactly one of `--in` or `--blank`.
+- Requires exactly one of `--in`, `--frames`, or `--blank`.
 - Output pixel dimensions are rounded down to even values with a floor of `2`: `dst_w = (src_w & !1).max(2)`, `dst_h = (src_h & !1).max(2)`.
 - Codec selection by `--out` extension:
   - `.webm` (case-insensitive): `libvpx-vp9` (`-crf 24 -b:v 0 -pix_fmt yuv420p`, plus `libopus` if `--in` has audio).
   - Other extensions: `libx264` (`-preset medium -crf 18 -pix_fmt yuv420p -movflags +faststart`, plus `aac` if `--in` has audio).
+- With `--frames`, renders `round(duration * fps).max(1)` frames at `t = idx / fps`, sampling PNG index `floor(t / step_duration).max(0).min(paths.len() - 1)` (verifying dimensions match the first frame) with no audio stream.
 - With `--blank`, renders `round(duration * fps).max(1)` frames.
 - Prints pretty-printed JSON summary to `stdout`.
 
@@ -153,7 +159,7 @@ Event kind groupings:
 
 - Origin `(0, 0)` is top-left; `+x` points right, `+y` points down.
 - `normalized` (`--coords normalized`, default): `x` and `y` must satisfy `0.0 <= x <= 1.0` and `0.0 <= y <= 1.0`.
-- `pixels` (`--coords pixels`): requires positive `(width, height)` from `--width`/`--height` (or fallback to `--in`/`--blank` dimensions in `frame`/`render`). Normalizes `x /= width`, `y /= height`, and `target_box` `{x /= width, y /= height, w /= width, h /= height}`, then requires `0.0 <= x <= 1.0` and `0.0 <= y <= 1.0`.
+- `pixels` (`--coords pixels`): requires positive `(width, height)` from `--width`/`--height` (or fallback to `--in`/`--frames`/`--blank` dimensions in `frame`/`render`). Normalizes `x /= width`, `y /= height`, and `target_box` `{x /= width, y /= height, w /= width, h /= height}`, then requires `0.0 <= x <= 1.0` and `0.0 <= y <= 1.0`.
 - All track evaluations (`trace`, `frame`) emit normalized coordinates in `[0.0, 1.0]`.
 - **Viewport projection**: When `zoom > 1.0001` (`place_viewport` threshold `> 1.000_001`), `crop_w = crop_h = 1.0 / zoom` (otherwise `crop_x = 0, crop_y = 0, crop_w = 1, crop_h = 1`). `snap_edges` anchors viewport borders within `[0, 1 - crop_w]` and `[0, 1 - crop_h]`. Screen pixel position of cursor is `((x - crop_x) / crop_w) * dst_w`, `((y - crop_y) / crop_h) * dst_h`.
 
@@ -319,7 +325,7 @@ Crate-root (`stylus::*`) re-exports:
 - **`render`**: `blank_canvas`, `compose_frame_grid`, `composite_frame`, `crop_and_scale_rgba`.
 - **`synthesize`**: `synthesize_discrete_moves`.
 - **`track`**: `PointerFrame`, `PointerTrack`.
-- **`video`**: `RenderSummary`, `VideoInfo`, `VideoSource`, `extract_video_frame`, `probe_video`, `render_video_stream`.
+- **`video`**: `RenderSummary`, `VideoInfo`, `VideoSource` (`Video`, `Frames`, `Blank`), `collect_frame_sequence`, `extract_video_frame`, `load_png_rgba`, `probe_video`, `render_video_stream`.
 
 ## Exit Codes
 
@@ -327,4 +333,4 @@ Crate-root (`stylus::*`) re-exports:
 |---|---|
 | `0` | Success (including `validate` on valid input) |
 | `1` | `validate` only: event validation failed (`t < 0`, non-finite values, out-of-range coordinates, invalid `target_box`, missing `--width`/`--height` for `pixels`, or only one of `--width`/`--height` supplied) |
-| `2` | CLI argument parse error; I/O failure; reading `stdin` (`-`) more than once; invalid JSON or unknown fields in events/config; invalid config values; invalid flags (`--duration`, `--fps`, `--at`, `--cols < 1` or `--tile-width < 16` when `at.len() > 1`, `--blank`, unpaired `--width`/`--height` on `trace`/`frame`/`render`, missing/conflicting `--in`/`--blank`, missing `--duration` on `render --blank`); `ffprobe`/`ffmpeg` failure |
+| `2` | CLI argument parse error; I/O failure; reading `stdin` (`-`) more than once; invalid JSON or unknown fields in events/config; invalid config values; invalid flags (`--duration`, `--fps`, `--step-duration`, `--at`, `--cols < 1` or `--tile-width < 16` when `at.len() > 1`, `--blank`, unpaired `--width`/`--height` on `trace`/`frame`/`render`, missing/conflicting `--in`/`--frames`/`--blank`, missing `--duration` on `render --blank`); `--frames` errors (empty/no PNGs, decode failure, or frame dimension mismatch); `ffprobe`/`ffmpeg` failure |
