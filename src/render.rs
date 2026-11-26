@@ -2,7 +2,8 @@ use crate::camera::CameraFrame;
 use crate::model::{CursorShape, MotionConfig};
 use crate::track::PointerFrame;
 use tiny_skia::{
-    Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
+    Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, StrokeDash,
+    Transform,
 };
 
 pub fn blank_canvas(width: u32, height: u32) -> Vec<u8> {
@@ -178,6 +179,77 @@ fn draw_ripple(pixmap: &mut Pixmap, x: f32, y: f32, progress: f64, base_scale: f
     }
 }
 
+fn draw_drag_feedback(
+    pixmap: &mut Pixmap,
+    vx_px: f32,
+    vy_px: f32,
+    origin_px: Option<(f32, f32)>,
+    base_scale: f32,
+    alpha: f64,
+) {
+    let a = alpha.clamp(0.0, 1.0) as f32;
+    if a <= 0.005 {
+        return;
+    }
+
+    if let Some((ox, oy)) = origin_px {
+        let dist = (vx_px - ox).hypot(vy_px - oy);
+        if dist > 4.0 {
+            let mut pb = PathBuilder::new();
+            pb.move_to(ox, oy);
+            pb.line_to(vx_px, vy_px);
+            if let Some(path) = pb.finish() {
+                let mut paint = Paint::default();
+                paint.set_color(Color::from_rgba(0.28, 0.72, 1.0, 0.70 * a).unwrap());
+                paint.anti_alias = true;
+                let stroke = Stroke {
+                    width: (2.2 * base_scale).max(1.2),
+                    line_cap: LineCap::Round,
+                    dash: StrokeDash::new(vec![6.0 * base_scale, 5.0 * base_scale], 0.0),
+                    ..Stroke::default()
+                };
+                pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            }
+        }
+
+        let mut dot_pb = PathBuilder::new();
+        dot_pb.push_circle(ox, oy, (4.5 * base_scale).max(2.5));
+        if let Some(dot) = dot_pb.finish() {
+            let mut fill_paint = Paint::default();
+            fill_paint.set_color(Color::from_rgba(0.28, 0.72, 1.0, 0.90 * a).unwrap());
+            fill_paint.anti_alias = true;
+            pixmap.fill_path(&dot, &fill_paint, FillRule::Winding, Transform::identity(), None);
+
+            let mut border_paint = Paint::default();
+            border_paint.set_color(Color::from_rgba(1.0, 1.0, 1.0, 0.92 * a).unwrap());
+            border_paint.anti_alias = true;
+            let border = Stroke {
+                width: (1.6 * base_scale).max(1.0),
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&dot, &border_paint, &border, Transform::identity(), None);
+        }
+    }
+
+    let mut halo_pb = PathBuilder::new();
+    halo_pb.push_circle(vx_px, vy_px, (12.0 * base_scale).max(6.0));
+    if let Some(halo) = halo_pb.finish() {
+        let mut halo_fill = Paint::default();
+        halo_fill.set_color(Color::from_rgba(0.25, 0.65, 1.0, 0.20 * a).unwrap());
+        halo_fill.anti_alias = true;
+        pixmap.fill_path(&halo, &halo_fill, FillRule::Winding, Transform::identity(), None);
+
+        let mut halo_ring = Paint::default();
+        halo_ring.set_color(Color::from_rgba(0.25, 0.65, 1.0, 0.85 * a).unwrap());
+        halo_ring.anti_alias = true;
+        let stroke = Stroke {
+            width: (2.2 * base_scale).max(1.2),
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&halo, &halo_ring, &stroke, Transform::identity(), None);
+    }
+}
+
 fn draw_cursor_instance(
     pixmap: &mut Pixmap,
     x: f32,
@@ -297,6 +369,23 @@ pub fn composite_frame(
     let vy_px = ((pf.y - camera.crop_y) / camera.crop_h) * dst_h as f64;
     let short_edge = (dst_w.min(dst_h) as f64).max(1.0);
     let base_scale = (short_edge / 1080.0).max(0.5) * motion.cursor_scale;
+
+    if pf.dragging {
+        let origin_px = pf.drag_origin.map(|(ox, oy)| {
+            (
+                (((ox - camera.crop_x) / camera.crop_w) * dst_w as f64) as f32,
+                (((oy - camera.crop_y) / camera.crop_h) * dst_h as f64) as f32,
+            )
+        });
+        draw_drag_feedback(
+            &mut pixmap,
+            vx_px as f32,
+            vy_px as f32,
+            origin_px,
+            base_scale as f32,
+            pf.alpha,
+        );
+    }
 
     if let Some(progress) = pf.click_progress {
         draw_ripple(
