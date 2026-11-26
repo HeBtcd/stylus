@@ -17,6 +17,18 @@ pub struct PointerFrame {
     pub cursor: CursorShape,
     pub click_progress: Option<f64>,
     pub double_click: bool,
+    #[serde(default)]
+    pub dragging: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drag_origin: Option<(f64, f64)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DragSpan {
+    start_t: f64,
+    end_t: f64,
+    origin_x: f64,
+    origin_y: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -32,6 +44,7 @@ struct TrackSample {
 pub struct PointerTrack {
     events: Vec<PointerEvent>,
     clicks: Vec<PointerEvent>,
+    drag_spans: Vec<DragSpan>,
     samples: Vec<TrackSample>,
     duration: f64,
     cfg: MotionConfig,
@@ -342,9 +355,44 @@ fn anchor_clicks(times: &[f64], xy: &mut [(f64, f64)], clicks: &[PointerEvent], 
     }
 }
 
+fn compute_drag_spans(events: &[PointerEvent], duration: f64) -> Vec<DragSpan> {
+    let mut spans = Vec::new();
+    let mut open: Option<(f64, f64, f64)> = None;
+    for e in events {
+        match e.kind {
+            PointerKind::DragStart => {
+                if open.is_none() {
+                    open = Some((e.t, e.x, e.y));
+                }
+            }
+            PointerKind::DragEnd | PointerKind::Up => {
+                if let Some((start_t, origin_x, origin_y)) = open.take() {
+                    spans.push(DragSpan {
+                        start_t,
+                        end_t: e.t.max(start_t),
+                        origin_x,
+                        origin_y,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some((start_t, origin_x, origin_y)) = open {
+        spans.push(DragSpan {
+            start_t,
+            end_t: duration.max(start_t),
+            origin_x,
+            origin_y,
+        });
+    }
+    spans
+}
+
 fn compute_press_scales(
     times: &[f64],
     presses: &[PointerEvent],
+    drag_spans: &[DragSpan],
     cfg: &MotionConfig,
 ) -> Vec<f64> {
     let n = times.len();
@@ -363,7 +411,10 @@ fn compute_press_scales(
     let target_at = |t: f64| -> f64 {
         let active = presses
             .iter()
-            .any(|p| t >= p.t - cfg.press_lead && t <= p.t + 0.08);
+            .any(|p| t >= p.t - cfg.press_lead && t <= p.t + 0.08)
+            || drag_spans
+                .iter()
+                .any(|s| t >= s.start_t - cfg.press_lead && t <= s.end_t);
         if active { cfg.press_scale } else { 1.0 }
     };
 
@@ -446,6 +497,7 @@ fn compute_rotations(times: &[f64], xy: &[(f64, f64)], cfg: &MotionConfig) -> Ve
 impl PointerTrack {
     pub fn build(events: &[PointerEvent], duration: f64, cfg: &MotionConfig) -> Self {
         let dense = synthesize_discrete_moves(events, cfg);
+        let drag_spans = compute_drag_spans(events, duration.max(0.0));
         let clicks: Vec<PointerEvent> = events
             .iter()
             .filter(|e| e.kind.is_click())
@@ -461,6 +513,7 @@ impl PointerTrack {
             return Self {
                 events: dense,
                 clicks,
+                drag_spans,
                 samples: Vec::new(),
                 duration: duration.max(0.0),
                 cfg: cfg.clone(),
@@ -490,7 +543,7 @@ impl PointerTrack {
         let (times, mut xy) = insert_click_grid_points(&grid_t, &filtered, &clicks);
         anchor_clicks(&times, &mut xy, &clicks, cfg.click_anchor_window);
 
-        let press_scales = compute_press_scales(&times, &presses, cfg);
+        let press_scales = compute_press_scales(&times, &presses, &drag_spans, cfg);
         let rotations = compute_rotations(&times, &xy, cfg);
 
         let samples = times
@@ -508,14 +561,33 @@ impl PointerTrack {
         Self {
             events: dense,
             clicks,
+            drag_spans,
             samples,
             duration,
             cfg: cfg.clone(),
         }
     }
 
-    fn active_cursor(&self, t: f64) -> CursorShape {
+    fn active_drag(&self, t: f64) -> Option<DragSpan> {
+        self.drag_spans
+            .iter()
+            .copied()
+            .find(|s| t >= s.start_t && t <= s.end_t)
+    }
+
+    fn active_cursor(&self, t: f64, drag: Option<DragSpan>) -> CursorShape {
         let idx = self.events.partition_point(|e| e.t <= t);
+        if let Some(span) = drag {
+            for e in self.events[..idx].iter().rev() {
+                if e.t < span.start_t {
+                    break;
+                }
+                if let Some(c) = e.cursor {
+                    return c;
+                }
+            }
+            return CursorShape::Hand;
+        }
         for e in self.events[..idx].iter().rev() {
             if let Some(c) = e.cursor {
                 return c;
@@ -608,7 +680,8 @@ impl PointerTrack {
             )
         };
 
-        let cursor = self.active_cursor(tc);
+        let drag = self.active_drag(tc);
+        let cursor = self.active_cursor(tc, drag);
         let alpha = self.compute_alpha(tc, cursor);
 
         let (click_progress, double_click) =
@@ -632,6 +705,11 @@ impl PointerTrack {
                 (None, false)
             };
 
+        let (dragging, drag_origin) = match drag {
+            Some(span) => (true, Some((span.origin_x, span.origin_y))),
+            None => (false, None),
+        };
+
         Some(PointerFrame {
             t: tc,
             x,
@@ -644,6 +722,8 @@ impl PointerTrack {
             cursor,
             click_progress,
             double_click,
+            dragging,
+            drag_origin,
         })
     }
 }
