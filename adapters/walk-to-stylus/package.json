@@ -1,0 +1,16 @@
+{
+  "name": "walk-to-stylus",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Pure, zero-dependency external projection adapter from unity-editor-simulator walk.jsonl ticks to stylus PointerEvent streams.",
+  "type": "module",
+  "exports": {
+    ".": "./src/project.mjs"
+  },
+  "bin": {
+    "walk-to-stylus": "./bin/walk-to-stylus.mjs"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}
