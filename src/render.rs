@@ -150,7 +150,15 @@ fn build_crosshair_path() -> Path {
     pb.finish().unwrap()
 }
 
-fn draw_ripple(pixmap: &mut Pixmap, x: f32, y: f32, progress: f64, base_scale: f32, alpha: f64, double_click: bool) {
+fn draw_ripple(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    progress: f64,
+    base_scale: f32,
+    alpha: f64,
+    double_click: bool,
+) {
     let draw_ring = |pm: &mut Pixmap, p: f64| {
         let eased = 1.0 - (1.0 - p).powi(3);
         let radius = ((8.0 + 34.0 * eased) as f32) * base_scale;
@@ -218,7 +226,13 @@ fn draw_drag_feedback(
             let mut fill_paint = Paint::default();
             fill_paint.set_color(Color::from_rgba(0.28, 0.72, 1.0, 0.90 * a).unwrap());
             fill_paint.anti_alias = true;
-            pixmap.fill_path(&dot, &fill_paint, FillRule::Winding, Transform::identity(), None);
+            pixmap.fill_path(
+                &dot,
+                &fill_paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
 
             let mut border_paint = Paint::default();
             border_paint.set_color(Color::from_rgba(1.0, 1.0, 1.0, 0.92 * a).unwrap());
@@ -237,7 +251,13 @@ fn draw_drag_feedback(
         let mut halo_fill = Paint::default();
         halo_fill.set_color(Color::from_rgba(0.25, 0.65, 1.0, 0.20 * a).unwrap());
         halo_fill.anti_alias = true;
-        pixmap.fill_path(&halo, &halo_fill, FillRule::Winding, Transform::identity(), None);
+        pixmap.fill_path(
+            &halo,
+            &halo_fill,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
 
         let mut halo_ring = Paint::default();
         halo_ring.set_color(Color::from_rgba(0.25, 0.65, 1.0, 0.85 * a).unwrap());

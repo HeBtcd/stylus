@@ -1,6 +1,6 @@
-use dynamics::{DynamicsDef, DynamicsPrecision, DynamicsState, kick, step, try_stop};
 use crate::model::{CursorShape, MotionConfig, PointerEvent, PointerKind};
 use crate::synthesize::synthesize_discrete_moves;
+use dynamics::{DynamicsDef, DynamicsPrecision, DynamicsState, kick, step, try_stop};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::SQRT_2;
 
@@ -70,7 +70,12 @@ fn smoother_step(u: f64) -> f64 {
     c * c * c * (10.0 + c * (-15.0 + 6.0 * c))
 }
 
-fn sample_raw_target(dense: &[PointerEvent], t: f64, duration: f64, loop_return: Option<f64>) -> (f64, f64) {
+fn sample_raw_target(
+    dense: &[PointerEvent],
+    t: f64,
+    duration: f64,
+    loop_return: Option<f64>,
+) -> (f64, f64) {
     let first = &dense[0];
     let last = dense.last().unwrap();
 
@@ -257,7 +262,11 @@ fn filter_xy(
     out
 }
 
-fn insert_click_grid_points(times: &[f64], xy: &[(f64, f64)], clicks: &[PointerEvent]) -> (Vec<f64>, Vec<(f64, f64)>) {
+fn insert_click_grid_points(
+    times: &[f64],
+    xy: &[(f64, f64)],
+    clicks: &[PointerEvent],
+) -> (Vec<f64>, Vec<(f64, f64)>) {
     if times.is_empty() || clicks.is_empty() {
         return (times.to_vec(), xy.to_vec());
     }
@@ -650,7 +659,10 @@ impl PointerTrack {
             let s = self.samples[0];
             let (vx, vy) = if n > 1 {
                 let dt = (self.samples[1].t - s.t).max(1e-6);
-                ((self.samples[1].x - s.x) / dt, (self.samples[1].y - s.y) / dt)
+                (
+                    (self.samples[1].x - s.x) / dt,
+                    (self.samples[1].y - s.y) / dt,
+                )
             } else {
                 (0.0, 0.0)
             };

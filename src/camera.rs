@@ -1,5 +1,5 @@
-use dynamics::{DynamicsPrecision, DynamicsState, kick, step, try_stop};
 use crate::model::{CameraConfig, PointerEvent};
+use dynamics::{DynamicsPrecision, DynamicsState, kick, step, try_stop};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -85,7 +85,12 @@ struct ZoomClip {
     focus_spans: Vec<FocusSpan>,
 }
 
-pub fn place_viewport(zoom: f64, focus_x: f64, focus_y: f64, snap_edges: f64) -> (f64, f64, f64, f64) {
+pub fn place_viewport(
+    zoom: f64,
+    focus_x: f64,
+    focus_y: f64,
+    snap_edges: f64,
+) -> (f64, f64, f64, f64) {
     let z = zoom.max(1.0);
     if z <= 1.000_001 {
         return (0.0, 0.0, 1.0, 1.0);

@@ -1,5 +1,5 @@
-use dynamics::DynamicsDef;
 use clap::ValueEnum;
+use dynamics::DynamicsDef;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
@@ -342,9 +342,8 @@ pub fn normalize_and_validate_events(
         CoordSpace::Pixels => match dims {
             Some((w, h)) if w > 0 && h > 0 => Some((w as f64, h as f64)),
             _ => {
-                errors.push(
-                    "pixels coordinate space requires positive --width and --height".into(),
-                );
+                errors
+                    .push("pixels coordinate space requires positive --width and --height".into());
                 return Err(errors);
             }
         },
@@ -437,12 +436,15 @@ pub fn validate_config(cfg: &StylusConfig) -> Result<(), Vec<String>> {
     check_non_neg(m.fitts_b, "motion.fitts_b", &mut errors);
     check_non_neg(m.min_move_dur, "motion.min_move_dur", &mut errors);
     check_non_neg(m.max_move_dur, "motion.max_move_dur", &mut errors);
-    if m.min_move_dur.is_finite() && m.max_move_dur.is_finite() && m.max_move_dur < m.min_move_dur
-    {
+    if m.min_move_dur.is_finite() && m.max_move_dur.is_finite() && m.max_move_dur < m.min_move_dur {
         errors.push("motion.max_move_dur must be >= motion.min_move_dur".into());
     }
     check_non_neg(m.arc_ratio, "motion.arc_ratio", &mut errors);
-    check_non_neg(m.click_anchor_window, "motion.click_anchor_window", &mut errors);
+    check_non_neg(
+        m.click_anchor_window,
+        "motion.click_anchor_window",
+        &mut errors,
+    );
     check_non_neg(m.press_lead, "motion.press_lead", &mut errors);
     if !m.press_scale.is_finite() || m.press_scale <= 0.1 || m.press_scale > 2.0 {
         errors.push("motion.press_scale must lie in (0.1, 2.0]".into());
@@ -451,7 +453,11 @@ pub fn validate_config(cfg: &StylusConfig) -> Result<(), Vec<String>> {
     if m.motion_blur_samples < 1 {
         errors.push("motion.motion_blur_samples must be >= 1".into());
     }
-    check_non_neg(m.motion_blur_shutter, "motion.motion_blur_shutter", &mut errors);
+    check_non_neg(
+        m.motion_blur_shutter,
+        "motion.motion_blur_shutter",
+        &mut errors,
+    );
     if let Some(v) = m.idle_hide_after {
         check_non_neg(v, "motion.idle_hide_after", &mut errors);
     }
