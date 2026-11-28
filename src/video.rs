@@ -173,7 +173,15 @@ pub fn extract_video_frame(path: &Path, at: f64, info: &VideoInfo) -> Result<Vec
     let output = Command::new("ffmpeg")
         .args(["-v", "error", "-ss", &format!("{at:.6}"), "-i"])
         .arg(path)
-        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
+        .args([
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "pipe:1",
+        ])
         .output()
         .with_context(|| format!("extract frame from {}", path.display()))?;
 
@@ -244,7 +252,16 @@ fn spawn_encoder(
     }
 
     if is_webm {
-        cmd.args(["-c:v", "libvpx-vp9", "-crf", "24", "-b:v", "0", "-pix_fmt", "yuv420p"]);
+        cmd.args([
+            "-c:v",
+            "libvpx-vp9",
+            "-crf",
+            "24",
+            "-b:v",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+        ]);
         if audio_source.is_some() {
             cmd.args(["-c:a", "libopus"]);
         }
@@ -329,7 +346,10 @@ pub fn render_video_stream(
                 .spawn()
                 .with_context(|| format!("spawn ffmpeg decoder for {}", in_path.display()))?;
 
-            let mut dec_stdout = decoder.stdout.take().context("open ffmpeg decoder stdout")?;
+            let mut dec_stdout = decoder
+                .stdout
+                .take()
+                .context("open ffmpeg decoder stdout")?;
             let mut frame_buf = vec![0u8; src_w as usize * src_h as usize * 4];
 
             while read_exact_or_eof(&mut dec_stdout, &mut frame_buf)? {
@@ -354,7 +374,9 @@ pub fn render_video_stream(
             }
 
             drop(dec_stdout);
-            let dec_out = decoder.wait_with_output().context("wait for ffmpeg decoder")?;
+            let dec_out = decoder
+                .wait_with_output()
+                .context("wait for ffmpeg decoder")?;
             if !dec_out.status.success() {
                 let err = String::from_utf8_lossy(&dec_out.stderr);
                 drop(enc_stdin);
@@ -371,7 +393,8 @@ pub fn render_video_stream(
             let mut cached_buf: Vec<u8> = Vec::new();
             for idx in 0..total {
                 let t = idx as f64 / fps;
-                let frame_idx = ((t / step_duration).floor().max(0.0) as usize).min(paths.len() - 1);
+                let frame_idx =
+                    ((t / step_duration).floor().max(0.0) as usize).min(paths.len() - 1);
                 if cached_idx != Some(frame_idx) {
                     cached_buf = load_png_rgba(&paths[frame_idx], src_w, src_h)?;
                     cached_idx = Some(frame_idx);
@@ -426,7 +449,9 @@ pub fn render_video_stream(
     }
 
     drop(enc_stdin);
-    let enc_out = encoder.wait_with_output().context("wait for ffmpeg encoder")?;
+    let enc_out = encoder
+        .wait_with_output()
+        .context("wait for ffmpeg encoder")?;
     if !enc_out.status.success() {
         let err = String::from_utf8_lossy(&enc_out.stderr);
         bail!("ffmpeg encoder failed: {}", err.trim());

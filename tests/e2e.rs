@@ -107,20 +107,18 @@ fn ffprobe_json(path: &Path) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
-fn create_solid_mp4(path: &Path, width: u32, height: u32, fps: u32, duration_s: f64, hex_color: &str) {
+fn create_solid_mp4(
+    path: &Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    duration_s: f64,
+    hex_color: &str,
+) {
     let source = format!("color=c={hex_color}:s={width}x{height}:r={fps}:d={duration_s:.3}");
     let out = Command::new("ffmpeg")
         .args([
-            "-y",
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            &source,
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
+            "-y", "-v", "error", "-f", "lavfi", "-i", &source, "-c:v", "libx264", "-pix_fmt",
             "yuv420p",
         ])
         .arg(path)
@@ -202,7 +200,9 @@ fn validate_pixels_coords_and_dimensions() {
     let p_str = p.to_str().unwrap();
 
     let ok = run_stylus(
-        &["validate", p_str, "--coords", "pixels", "--width", "1920", "--height", "1080"],
+        &[
+            "validate", p_str, "--coords", "pixels", "--width", "1920", "--height", "1080",
+        ],
         None,
     );
     assert_eq!(ok.status.code(), Some(0));
@@ -217,7 +217,9 @@ fn validate_pixels_coords_and_dimensions() {
     assert_eq!(single_dim.status.code(), Some(1));
 
     let zero_dim = run_stylus(
-        &["validate", p_str, "--coords", "pixels", "--width", "0", "--height", "1080"],
+        &[
+            "validate", p_str, "--coords", "pixels", "--width", "0", "--height", "1080",
+        ],
         None,
     );
     assert_eq!(zero_dim.status.code(), Some(1));
@@ -246,9 +248,18 @@ fn validate_pixels_coords_and_dimensions() {
 fn validate_semantic_errors_exit_1() {
     let dir = TestDir::new("validate_semantic");
     for (name, payload) in [
-        ("neg_t.jsonl", "{\"t\":-0.1,\"x\":0.5,\"y\":0.5,\"kind\":\"click\"}\n"),
-        ("neg_x.jsonl", "{\"t\":0.0,\"x\":-0.01,\"y\":0.5,\"kind\":\"click\"}\n"),
-        ("hi_y.jsonl", "{\"t\":0.0,\"x\":0.5,\"y\":1.01,\"kind\":\"click\"}\n"),
+        (
+            "neg_t.jsonl",
+            "{\"t\":-0.1,\"x\":0.5,\"y\":0.5,\"kind\":\"click\"}\n",
+        ),
+        (
+            "neg_x.jsonl",
+            "{\"t\":0.0,\"x\":-0.01,\"y\":0.5,\"kind\":\"click\"}\n",
+        ),
+        (
+            "hi_y.jsonl",
+            "{\"t\":0.0,\"x\":0.5,\"y\":1.01,\"kind\":\"click\"}\n",
+        ),
         (
             "bad_box.jsonl",
             "{\"t\":0.0,\"x\":0.5,\"y\":0.5,\"kind\":\"click\",\"target_box\":{\"x\":0.1,\"y\":0.1,\"w\":0.0,\"h\":0.2}}\n",
@@ -314,7 +325,15 @@ fn trace_discrete_move_synthesis_vs_no_synthesize() {
     let p_str = p.to_str().unwrap();
 
     let synth_stdout = run_stylus_ok(
-        &["trace", p_str, "--duration", "1.2", "--fps", "50", "--no-auto-zoom"],
+        &[
+            "trace",
+            p_str,
+            "--duration",
+            "1.2",
+            "--fps",
+            "50",
+            "--no-auto-zoom",
+        ],
         None,
     );
     let synth_rows = parse_jsonl(&synth_stdout);
@@ -335,7 +354,10 @@ fn trace_discrete_move_synthesis_vs_no_synthesize() {
     let dy = 0.5_f64;
     let chord_len = dx.hypot(dy);
     let perp_dist = ((sx - 0.1) * dy - (sy - 0.2) * dx).abs() / chord_len;
-    assert!(perp_dist > 0.01, "expected arced trajectory off chord, got {perp_dist}");
+    assert!(
+        perp_dist > 0.01,
+        "expected arced trajectory off chord, got {perp_dist}"
+    );
 
     let nosynth_stdout = run_stylus_ok(
         &[
@@ -355,8 +377,14 @@ fn trace_discrete_move_synthesis_vs_no_synthesize() {
     let mid_nosynth = &nosynth_rows[30]["pointer"];
     let nx = mid_nosynth["x"].as_f64().unwrap();
     let ny = mid_nosynth["y"].as_f64().unwrap();
-    assert!((nx - 0.1).abs() < 1e-6, "expected stationary x before anchor window, got {nx}");
-    assert!((ny - 0.2).abs() < 1e-6, "expected stationary y before anchor window, got {ny}");
+    assert!(
+        (nx - 0.1).abs() < 1e-6,
+        "expected stationary x before anchor window, got {nx}"
+    );
+    assert!(
+        (ny - 0.2).abs() < 1e-6,
+        "expected stationary y before anchor window, got {ny}"
+    );
 }
 
 #[test]
@@ -372,7 +400,15 @@ fn trace_exact_click_anchoring_and_ripple() {
     let p_str = p.to_str().unwrap();
 
     let stdout = run_stylus_ok(
-        &["trace", p_str, "--duration", "2.0", "--fps", "100", "--no-auto-zoom"],
+        &[
+            "trace",
+            p_str,
+            "--duration",
+            "2.0",
+            "--fps",
+            "100",
+            "--no-auto-zoom",
+        ],
         None,
     );
     let rows = parse_jsonl(&stdout);
@@ -391,7 +427,10 @@ fn trace_exact_click_anchoring_and_ripple() {
 
     let at_120 = &rows[120]["pointer"];
     let prog = at_120["click_progress"].as_f64().unwrap();
-    assert!(prog > 0.2 && prog < 0.6, "unexpected ripple progress {prog}");
+    assert!(
+        prog > 0.2 && prog < 0.6,
+        "unexpected ripple progress {prog}"
+    );
     assert_eq!(at_120["double_click"].as_bool(), Some(true));
 
     let at_150 = &rows[150]["pointer"];
@@ -536,7 +575,15 @@ fn trace_auto_zoom_clustering_and_viewport_clamping() {
     assert!((c3["focus_y"].as_f64().unwrap() - 0.5).abs() < 0.08);
 
     let no_zoom_out = run_stylus_ok(
-        &["trace", p_str, "--duration", "8.0", "--fps", "20", "--no-auto-zoom"],
+        &[
+            "trace",
+            p_str,
+            "--duration",
+            "8.0",
+            "--fps",
+            "20",
+            "--no-auto-zoom",
+        ],
         None,
     );
     for row in parse_jsonl(&no_zoom_out) {
@@ -671,7 +718,10 @@ fn trace_config_file_and_cli_overrides() {
         .iter()
         .map(|r| r["camera"]["zoom"].as_f64().unwrap())
         .fold(0.0_f64, f64::max);
-    assert!(max_zoom > 2.2, "expected config zoom_scale 2.5, got max {max_zoom}");
+    assert!(
+        max_zoom > 2.2,
+        "expected config zoom_scale 2.5, got max {max_zoom}"
+    );
     for row in &rows_cfg {
         assert!(row["pointer"]["click_progress"].is_null());
     }
@@ -1056,7 +1106,10 @@ fn render_in_mp4_roundtrip_and_webm_output() {
     assert_eq!(mp4_stream["height"], 240);
     assert_eq!(mp4_stream["nb_read_frames"].as_str(), Some("12"));
     let mp4_dur = parse_duration_field(&mp4_probe["format"]["duration"]);
-    assert!((mp4_dur - 0.5).abs() < 0.1, "unexpected mp4 duration {mp4_dur}");
+    assert!(
+        (mp4_dur - 0.5).abs() < 0.1,
+        "unexpected mp4 duration {mp4_dur}"
+    );
 
     let empty_ev = dir.write_file("empty.jsonl", "");
     let check_png = dir.file("roundtrip_frame.png");
@@ -1120,7 +1173,10 @@ fn render_in_mp4_roundtrip_and_webm_output() {
     assert_eq!(webm_stream["height"], 240);
     assert_eq!(webm_stream["nb_read_frames"].as_str(), Some("10"));
     let webm_dur = parse_duration_field(&webm_probe["format"]["duration"]);
-    assert!((webm_dur - 0.5).abs() < 0.1, "unexpected webm duration {webm_dur}");
+    assert!(
+        (webm_dur - 0.5).abs() < 0.1,
+        "unexpected webm duration {webm_dur}"
+    );
 
     let out_in_webm = dir.file("in_roundtrip.webm");
     let in_webm_raw = run_stylus_ok(
@@ -1195,7 +1251,10 @@ fn trace_and_frame_cursor_shapes_blur_and_zero_duration() {
     let dir = TestDir::new("cursor_shapes");
 
     let empty_p = dir.write_file("empty.jsonl", "");
-    let empty_trace = run_stylus_ok(&["trace", empty_p.to_str().unwrap(), "--duration", "0.0"], None);
+    let empty_trace = run_stylus_ok(
+        &["trace", empty_p.to_str().unwrap(), "--duration", "0.0"],
+        None,
+    );
     let empty_rows = parse_jsonl(&empty_trace);
     assert_eq!(empty_rows.len(), 1);
     assert!((empty_rows[0]["t"].as_f64().unwrap()).abs() < 1e-12);
@@ -1254,7 +1313,9 @@ fn trace_and_frame_cursor_shapes_blur_and_zero_duration() {
     for shape in ["hand", "text", "crosshair"] {
         let shape_ev = dir.write_file(
             &format!("{shape}.jsonl"),
-            &format!("{{\"t\":0.0,\"x\":288.0,\"y\":216.0,\"kind\":\"move\",\"cursor\":\"{shape}\"}}\n"),
+            &format!(
+                "{{\"t\":0.0,\"x\":288.0,\"y\":216.0,\"kind\":\"move\",\"cursor\":\"{shape}\"}}\n"
+            ),
         );
         let shape_png = dir.file(&format!("{shape}.png"));
         run_stylus_ok(
@@ -1282,7 +1343,10 @@ fn trace_and_frame_cursor_shapes_blur_and_zero_duration() {
                 }
             }
         }
-        assert!(changed > 15, "expected drawn pixels for cursor shape {shape}, got {changed}");
+        assert!(
+            changed > 15,
+            "expected drawn pixels for cursor shape {shape}, got {changed}"
+        );
     }
 
     let fast_ev = dir.write_file(
@@ -1339,10 +1403,20 @@ fn trace_and_frame_cursor_shapes_blur_and_zero_duration() {
     let pm_noblur = Pixmap::decode_png(&fs::read(&noblur_png).unwrap()).unwrap();
     assert_ne!(pm_blur.data(), pm_noblur.data());
 
-    let bad_dur = run_stylus(&["trace", empty_p.to_str().unwrap(), "--duration", "-0.5"], None);
+    let bad_dur = run_stylus(
+        &["trace", empty_p.to_str().unwrap(), "--duration", "-0.5"],
+        None,
+    );
     assert_eq!(bad_dur.status.code(), Some(2));
     let bad_fps = run_stylus(
-        &["trace", empty_p.to_str().unwrap(), "--duration", "1.0", "--fps", "0"],
+        &[
+            "trace",
+            empty_p.to_str().unwrap(),
+            "--duration",
+            "1.0",
+            "--fps",
+            "0",
+        ],
         None,
     );
     assert_eq!(bad_fps.status.code(), Some(2));
@@ -1530,15 +1604,7 @@ fn frame_multi_at_validation_errors_exit_2() {
 
     let bad_cols = run_stylus(
         &[
-            "frame",
-            ev_str,
-            "--blank",
-            "320x240",
-            "--at",
-            "0.1,0.2",
-            "--cols",
-            "0",
-            "--out",
+            "frame", ev_str, "--blank", "320x240", "--at", "0.1,0.2", "--cols", "0", "--out",
             out_str,
         ],
         None,
@@ -1564,14 +1630,7 @@ fn frame_multi_at_validation_errors_exit_2() {
 
     let bad_neg_at = run_stylus(
         &[
-            "frame",
-            ev_str,
-            "--blank",
-            "320x240",
-            "--at",
-            "0.1,-0.2",
-            "--out",
-            out_str,
+            "frame", ev_str, "--blank", "320x240", "--at", "0.1,-0.2", "--out", out_str,
         ],
         None,
     );
@@ -1579,14 +1638,7 @@ fn frame_multi_at_validation_errors_exit_2() {
 
     let bad_nan_at = run_stylus(
         &[
-            "frame",
-            ev_str,
-            "--blank",
-            "320x240",
-            "--at",
-            "0.1,NaN",
-            "--out",
-            out_str,
+            "frame", ev_str, "--blank", "320x240", "--at", "0.1,NaN", "--out", out_str,
         ],
         None,
     );
@@ -1594,14 +1646,7 @@ fn frame_multi_at_validation_errors_exit_2() {
 
     let bad_inf_at = run_stylus(
         &[
-            "frame",
-            ev_str,
-            "--blank",
-            "320x240",
-            "--at",
-            "0.1,inf",
-            "--out",
-            out_str,
+            "frame", ev_str, "--blank", "320x240", "--at", "0.1,inf", "--out", out_str,
         ],
         None,
     );
@@ -1656,9 +1701,15 @@ fn render_frames_sequence_and_frame_extraction() {
 
     let pm_grid = Pixmap::decode_png(&fs::read(&grid_png).unwrap()).unwrap();
     let [r0, g0, b0, _] = pixel_rgba(&pm_grid, 4 + 8, 4 + 8);
-    assert!(r0 > 150 && g0 < 60 && b0 < 60, "expected red tile 0, got [{r0},{g0},{b0}]");
+    assert!(
+        r0 > 150 && g0 < 60 && b0 < 60,
+        "expected red tile 0, got [{r0},{g0},{b0}]"
+    );
     let [r1, g1, b1, _] = pixel_rgba(&pm_grid, 4 + 160 + 4 + 8, 4 + 8);
-    assert!(g1 > 150 && r1 < 60 && b1 < 60, "expected green tile 1, got [{r1},{g1},{b1}]");
+    assert!(
+        g1 > 150 && r1 < 60 && b1 < 60,
+        "expected green tile 1, got [{r1},{g1},{b1}]"
+    );
 
     let out_mp4 = dir.file("walk.mp4");
     let summary_raw = run_stylus_ok(

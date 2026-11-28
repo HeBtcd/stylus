@@ -1,6 +1,14 @@
 [package]
 name = "stylus"
+version = "0.1.0"
 edition = "2024"
+description = "Headless Rust cursor spring-physics, auto-zoom camera, and motion-blur video compositor CLI and library."
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/HeBtcd/stylus"
+homepage = "https://github.com/HeBtcd/stylus"
+keywords = ["cursor", "video", "animation", "cli", "screen-recording"]
+categories = ["command-line-utilities", "multimedia::video"]
 publish = false
 
 [dependencies]

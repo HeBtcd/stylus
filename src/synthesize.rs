@@ -17,9 +17,7 @@ pub fn synthesize_discrete_moves(events: &[PointerEvent], cfg: &MotionConfig) ->
         let gap = next.t - prev.t;
 
         if dist > 0.005 && gap > 0.12 {
-            let target_w = next
-                .target_box
-                .map_or(0.05, |b| b.w.min(b.h).max(1e-4));
+            let target_w = next.target_box.map_or(0.05, |b| b.w.min(b.h).max(1e-4));
             let fitts = cfg.fitts_a + cfg.fitts_b * (dist / target_w + 1.0).log2();
             let raw_dur = fitts.clamp(cfg.min_move_dur, cfg.max_move_dur);
             let dwell = if next.kind.is_click() {
@@ -33,13 +31,14 @@ pub fn synthesize_discrete_moves(events: &[PointerEvent], cfg: &MotionConfig) ->
             if move_dur > 0.01 {
                 let arrive_t = next.t - dwell;
                 let start_t = (arrive_t - move_dur).max(prev.t);
-                let step_kind = if matches!(prev.kind, PointerKind::DragStart | PointerKind::DragMove)
-                    && matches!(next.kind, PointerKind::DragMove | PointerKind::DragEnd)
-                {
-                    PointerKind::DragMove
-                } else {
-                    PointerKind::Move
-                };
+                let step_kind =
+                    if matches!(prev.kind, PointerKind::DragStart | PointerKind::DragMove)
+                        && matches!(next.kind, PointerKind::DragMove | PointerKind::DragEnd)
+                    {
+                        PointerKind::DragMove
+                    } else {
+                        PointerKind::Move
+                    };
 
                 if start_t > prev.t + 1e-6 {
                     out.push(PointerEvent {
@@ -58,7 +57,11 @@ pub fn synthesize_discrete_moves(events: &[PointerEvent], cfg: &MotionConfig) ->
                 let steps = (span * 120.0).round().max(2.0) as usize;
                 let nx = -dy / dist;
                 let ny = dx / dist;
-                let sign = if dx * 0.7 + dy * 1.3 >= 0.0 { 1.0 } else { -1.0 };
+                let sign = if dx * 0.7 + dy * 1.3 >= 0.0 {
+                    1.0
+                } else {
+                    -1.0
+                };
                 let arc_amp = dist * cfg.arc_ratio * sign;
 
                 for s in 1..steps {

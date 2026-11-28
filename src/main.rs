@@ -137,9 +137,7 @@ impl InputReader {
             }
             self.stdin_used = true;
             let mut buf = String::new();
-            io::stdin()
-                .read_to_string(&mut buf)
-                .context("read stdin")?;
+            io::stdin().read_to_string(&mut buf).context("read stdin")?;
             Ok(buf)
         } else {
             fs::read_to_string(path).with_context(|| format!("read {}", path.display()))
@@ -164,7 +162,10 @@ fn parse_dimensions(raw: &str) -> Result<(u32, u32)> {
     Ok((w, h))
 }
 
-fn load_and_apply_config(reader: &mut InputReader, tuning: &CommonTuningArgs) -> Result<StylusConfig> {
+fn load_and_apply_config(
+    reader: &mut InputReader,
+    tuning: &CommonTuningArgs,
+) -> Result<StylusConfig> {
     let mut cfg = if let Some(path) = &tuning.config {
         let raw = reader.read_text(path)?;
         serde_json::from_str::<StylusConfig>(&raw)
@@ -270,7 +271,10 @@ fn run(cli: Cli) -> Result<u8> {
             if !fps.is_finite() || fps <= 0.0 {
                 bail!("--fps must be finite and > 0");
             }
-            if matches!((tuning.width, tuning.height), (Some(_), None) | (None, Some(_))) {
+            if matches!(
+                (tuning.width, tuning.height),
+                (Some(_), None) | (None, Some(_))
+            ) {
                 bail!("--width and --height must both be provided");
             }
             let cfg = load_and_apply_config(&mut reader, &tuning)?;
@@ -327,7 +331,10 @@ fn run(cli: Cli) -> Result<u8> {
             if at.len() > 1 && (cols == 0 || tile_width < 16) {
                 bail!("--cols must be >= 1 and --tile-width must be >= 16");
             }
-            if matches!((tuning.width, tuning.height), (Some(_), None) | (None, Some(_))) {
+            if matches!(
+                (tuning.width, tuning.height),
+                (Some(_), None) | (None, Some(_))
+            ) {
                 bail!("--width and --height must both be provided");
             }
             let cfg = load_and_apply_config(&mut reader, &tuning)?;
@@ -339,41 +346,50 @@ fn run(cli: Cli) -> Result<u8> {
                 Blank(Vec<u8>),
             }
 
-            let (src_w, src_h, src_duration, frame_src, has_explicit_src_dur) =
-                match (input_video, blank, frames) {
-                    (Some(v_path), None, None) => {
-                        let info = probe_video(&v_path)?;
-                        (
-                            info.width,
-                            info.height,
-                            info.duration.max(max_at),
-                            FrameSource::Video(v_path, info),
-                            true,
-                        )
-                    }
-                    (None, None, Some(frames_dir)) => {
-                        let (paths, w, h) = collect_frame_sequence(&frames_dir)?;
-                        let seq_dur = paths.len() as f64 * step_duration;
-                        let d = duration.unwrap_or(seq_dur).max(max_at);
-                        (w, h, d, FrameSource::Frames(paths, step_duration), true)
-                    }
-                    (None, Some(blank_spec), None) => {
-                        let (w, h) = parse_dimensions(&blank_spec)?;
-                        let d = match duration {
-                            Some(d) => {
-                                if !d.is_finite() || d <= 0.0 {
-                                    bail!("--duration must be finite and > 0");
-                                }
-                                d
+            let (src_w, src_h, src_duration, frame_src, has_explicit_src_dur) = match (
+                input_video,
+                blank,
+                frames,
+            ) {
+                (Some(v_path), None, None) => {
+                    let info = probe_video(&v_path)?;
+                    (
+                        info.width,
+                        info.height,
+                        info.duration.max(max_at),
+                        FrameSource::Video(v_path, info),
+                        true,
+                    )
+                }
+                (None, None, Some(frames_dir)) => {
+                    let (paths, w, h) = collect_frame_sequence(&frames_dir)?;
+                    let seq_dur = paths.len() as f64 * step_duration;
+                    let d = duration.unwrap_or(seq_dur).max(max_at);
+                    (w, h, d, FrameSource::Frames(paths, step_duration), true)
+                }
+                (None, Some(blank_spec), None) => {
+                    let (w, h) = parse_dimensions(&blank_spec)?;
+                    let d = match duration {
+                        Some(d) => {
+                            if !d.is_finite() || d <= 0.0 {
+                                bail!("--duration must be finite and > 0");
                             }
-                            None => (max_at + 1.0).max(1.0),
-                        };
-                        (w, h, d, FrameSource::Blank(blank_canvas(w, h)), duration.is_some())
-                    }
-                    _ => bail!(
-                        "frame requires exactly one of --in <video>, --frames <dir>, or --blank <WxH>"
-                    ),
-                };
+                            d
+                        }
+                        None => (max_at + 1.0).max(1.0),
+                    };
+                    (
+                        w,
+                        h,
+                        d,
+                        FrameSource::Blank(blank_canvas(w, h)),
+                        duration.is_some(),
+                    )
+                }
+                _ => bail!(
+                    "frame requires exactly one of --in <video>, --frames <dir>, or --blank <WxH>"
+                ),
+            };
 
             let dims = resolve_dims(tuning.width, tuning.height, Some((src_w, src_h)));
             let norm = read_and_prepare_events(&mut reader, &events, tuning.coords, dims)?;
@@ -486,8 +502,8 @@ fn run(cli: Cli) -> Result<u8> {
                 }));
             }
 
-            let (grid, actual_cols, rows) = compose_frame_grid(&tiles, cols, tile_w, tile_h)
-                .context("compose frame grid")?;
+            let (grid, actual_cols, rows) =
+                compose_frame_grid(&tiles, cols, tile_w, tile_h).context("compose frame grid")?;
             grid.save_png(&out)
                 .with_context(|| format!("save PNG {}", out.display()))?;
 
@@ -523,7 +539,10 @@ fn run(cli: Cli) -> Result<u8> {
             if !step_duration.is_finite() || step_duration <= 0.0 {
                 bail!("--step-duration must be finite and > 0");
             }
-            if matches!((tuning.width, tuning.height), (Some(_), None) | (None, Some(_))) {
+            if matches!(
+                (tuning.width, tuning.height),
+                (Some(_), None) | (None, Some(_))
+            ) {
                 bail!("--width and --height must both be provided");
             }
             let cfg = load_and_apply_config(&mut reader, &tuning)?;
@@ -578,8 +597,7 @@ fn run(cli: Cli) -> Result<u8> {
                 }
                 (None, Some(blank_spec), None) => {
                     let (w, h) = parse_dimensions(&blank_spec)?;
-                    let d = duration
-                        .context("--blank requires --duration <sec> for render")?;
+                    let d = duration.context("--blank requires --duration <sec> for render")?;
                     if !d.is_finite() || d <= 0.0 {
                         bail!("--duration must be finite and > 0");
                     }
@@ -591,9 +609,7 @@ fn run(cli: Cli) -> Result<u8> {
             };
 
             let (src_w, src_h, src_fps, src_dur) = match &owned {
-                OwnedSource::Video {
-                    w, h, fps, dur, ..
-                } => (*w, *h, *fps, *dur),
+                OwnedSource::Video { w, h, fps, dur, .. } => (*w, *h, *fps, *dur),
                 OwnedSource::Frames { w, h, dur, .. } => (*w, *h, 60.0, *dur),
                 OwnedSource::Blank { w, h, dur } => (*w, *h, 60.0, *dur),
             };
