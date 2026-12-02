@@ -326,132 +326,138 @@ pub fn render_video_stream(
 
     let mut frames_written = 0usize;
 
-    match source {
-        VideoSource::Video(in_path) => {
-            let mut decoder = Command::new("ffmpeg")
-                .args(["-v", "error", "-i"])
-                .arg(in_path)
-                .args([
-                    "-vf",
-                    &format!("fps={fps:.6}"),
-                    "-f",
-                    "rawvideo",
-                    "-pix_fmt",
-                    "rgba",
-                    "pipe:1",
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .with_context(|| format!("spawn ffmpeg decoder for {}", in_path.display()))?;
+    let stream_res: Result<()> = (|| {
+        match source {
+            VideoSource::Video(in_path) => {
+                let mut decoder = Command::new("ffmpeg")
+                    .args(["-v", "error", "-i"])
+                    .arg(in_path)
+                    .args([
+                        "-vf",
+                        &format!("fps={fps:.6}"),
+                        "-f",
+                        "rawvideo",
+                        "-pix_fmt",
+                        "rgba",
+                        "pipe:1",
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .with_context(|| format!("spawn ffmpeg decoder for {}", in_path.display()))?;
 
-            let mut dec_stdout = decoder
-                .stdout
-                .take()
-                .context("open ffmpeg decoder stdout")?;
-            let mut frame_buf = vec![0u8; src_w as usize * src_h as usize * 4];
+                let mut dec_stdout = decoder
+                    .stdout
+                    .take()
+                    .context("open ffmpeg decoder stdout")?;
+                let mut frame_buf = vec![0u8; src_w as usize * src_h as usize * 4];
 
-            while read_exact_or_eof(&mut dec_stdout, &mut frame_buf)? {
-                let t = frames_written as f64 / fps;
-                let pf = pointer_track.evaluate(t);
-                let cf = camera_track.evaluate(t);
-                let pixmap = composite_frame(
-                    &frame_buf,
-                    src_w,
-                    src_h,
-                    dst_w,
-                    dst_h,
-                    pf.as_ref(),
-                    &cf,
-                    motion,
-                    fps,
-                );
-                enc_stdin
-                    .write_all(pixmap.data())
-                    .context("write composited frame to ffmpeg encoder")?;
-                frames_written += 1;
-            }
+                let dec_loop_res: Result<()> = (|| {
+                    while read_exact_or_eof(&mut dec_stdout, &mut frame_buf)? {
+                        let t = frames_written as f64 / fps;
+                        let pf = pointer_track.evaluate(t);
+                        let cf = camera_track.evaluate(t);
+                        let pixmap = composite_frame(
+                            &frame_buf,
+                            src_w,
+                            src_h,
+                            dst_w,
+                            dst_h,
+                            pf.as_ref(),
+                            &cf,
+                            motion,
+                            fps,
+                        );
+                        enc_stdin
+                            .write_all(pixmap.data())
+                            .context("write composited frame to ffmpeg encoder")?;
+                        frames_written += 1;
+                    }
+                    Ok(())
+                })();
 
-            drop(dec_stdout);
-            let dec_out = decoder
-                .wait_with_output()
-                .context("wait for ffmpeg decoder")?;
-            if !dec_out.status.success() {
-                let err = String::from_utf8_lossy(&dec_out.stderr);
-                drop(enc_stdin);
-                let _ = encoder.wait();
-                bail!("ffmpeg decoder failed: {}", err.trim());
-            }
-        }
-        VideoSource::Frames {
-            paths,
-            step_duration,
-        } => {
-            let total = (duration * fps).round().max(1.0) as usize;
-            let mut cached_idx: Option<usize> = None;
-            let mut cached_buf: Vec<u8> = Vec::new();
-            for idx in 0..total {
-                let t = idx as f64 / fps;
-                let frame_idx =
-                    ((t / step_duration).floor().max(0.0) as usize).min(paths.len() - 1);
-                if cached_idx != Some(frame_idx) {
-                    cached_buf = load_png_rgba(&paths[frame_idx], src_w, src_h)?;
-                    cached_idx = Some(frame_idx);
+                drop(dec_stdout);
+                let dec_out = decoder
+                    .wait_with_output()
+                    .context("wait for ffmpeg decoder")?;
+                dec_loop_res?;
+                if !dec_out.status.success() {
+                    let err = String::from_utf8_lossy(&dec_out.stderr);
+                    bail!("ffmpeg decoder failed: {}", err.trim());
                 }
-                let pf = pointer_track.evaluate(t);
-                let cf = camera_track.evaluate(t);
-                let pixmap = composite_frame(
-                    &cached_buf,
-                    src_w,
-                    src_h,
-                    dst_w,
-                    dst_h,
-                    pf.as_ref(),
-                    &cf,
-                    motion,
-                    fps,
-                );
-                enc_stdin
-                    .write_all(pixmap.data())
-                    .context("write composited frame to ffmpeg encoder")?;
-                frames_written += 1;
+            }
+            VideoSource::Frames {
+                paths,
+                step_duration,
+            } => {
+                let total = (duration * fps).round().max(1.0) as usize;
+                let mut cached_idx: Option<usize> = None;
+                let mut cached_buf: Vec<u8> = Vec::new();
+                for idx in 0..total {
+                    let t = idx as f64 / fps;
+                    let frame_idx =
+                        ((t / step_duration).floor().max(0.0) as usize).min(paths.len() - 1);
+                    if cached_idx != Some(frame_idx) {
+                        cached_buf = load_png_rgba(&paths[frame_idx], src_w, src_h)?;
+                        cached_idx = Some(frame_idx);
+                    }
+                    let pf = pointer_track.evaluate(t);
+                    let cf = camera_track.evaluate(t);
+                    let pixmap = composite_frame(
+                        &cached_buf,
+                        src_w,
+                        src_h,
+                        dst_w,
+                        dst_h,
+                        pf.as_ref(),
+                        &cf,
+                        motion,
+                        fps,
+                    );
+                    enc_stdin
+                        .write_all(pixmap.data())
+                        .context("write composited frame to ffmpeg encoder")?;
+                    frames_written += 1;
+                }
+            }
+            VideoSource::Blank {
+                width,
+                height,
+                duration: blank_dur,
+            } => {
+                let blank = blank_canvas(width, height);
+                let total = (blank_dur * fps).round().max(1.0) as usize;
+                for idx in 0..total {
+                    let t = idx as f64 / fps;
+                    let pf = pointer_track.evaluate(t);
+                    let cf = camera_track.evaluate(t);
+                    let pixmap = composite_frame(
+                        &blank,
+                        width,
+                        height,
+                        dst_w,
+                        dst_h,
+                        pf.as_ref(),
+                        &cf,
+                        motion,
+                        fps,
+                    );
+                    enc_stdin
+                        .write_all(pixmap.data())
+                        .context("write blank composited frame to ffmpeg encoder")?;
+                    frames_written += 1;
+                }
             }
         }
-        VideoSource::Blank {
-            width,
-            height,
-            duration: blank_dur,
-        } => {
-            let blank = blank_canvas(width, height);
-            let total = (blank_dur * fps).round().max(1.0) as usize;
-            for idx in 0..total {
-                let t = idx as f64 / fps;
-                let pf = pointer_track.evaluate(t);
-                let cf = camera_track.evaluate(t);
-                let pixmap = composite_frame(
-                    &blank,
-                    width,
-                    height,
-                    dst_w,
-                    dst_h,
-                    pf.as_ref(),
-                    &cf,
-                    motion,
-                    fps,
-                );
-                enc_stdin
-                    .write_all(pixmap.data())
-                    .context("write blank composited frame to ffmpeg encoder")?;
-                frames_written += 1;
-            }
-        }
-    }
+        Ok(())
+    })();
 
     drop(enc_stdin);
     let enc_out = encoder
         .wait_with_output()
         .context("wait for ffmpeg encoder")?;
+    stream_res?;
     if !enc_out.status.success() {
         let err = String::from_utf8_lossy(&enc_out.stderr);
         bail!("ffmpeg encoder failed: {}", err.trim());

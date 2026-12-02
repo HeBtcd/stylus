@@ -364,7 +364,16 @@ fn run(cli: Cli) -> Result<u8> {
                 (None, None, Some(frames_dir)) => {
                     let (paths, w, h) = collect_frame_sequence(&frames_dir)?;
                     let seq_dur = paths.len() as f64 * step_duration;
-                    let d = duration.unwrap_or(seq_dur).max(max_at);
+                    let d = match duration {
+                        Some(d) => {
+                            if !d.is_finite() || d <= 0.0 {
+                                bail!("--duration must be finite and > 0");
+                            }
+                            d
+                        }
+                        None => seq_dur,
+                    }
+                    .max(max_at);
                     (w, h, d, FrameSource::Frames(paths, step_duration), true)
                 }
                 (None, Some(blank_spec), None) => {
