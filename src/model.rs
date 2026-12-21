@@ -1,485 +1,429 @@
 use clap::ValueEnum;
-use dynamics::DynamicsDef;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+pub const MAX_DIM: u32 = 8192;
+pub const MAX_FRAMES: usize = 36_000;
+pub const MAX_FPS: f64 = 240.0;
+pub const DEFAULT_ZOOM_SCALE: f64 = 1.85;
+pub const DEFAULT_CURSOR_SCALE: f64 = 1.0;
+pub const DEFAULT_STEP_DURATION_SEC: f64 = 0.5;
+pub const DEFAULT_FPS: f64 = 60.0;
+pub const DEFAULT_COLS: u32 = 4;
+pub const DEFAULT_TILE_WIDTH: u32 = 480;
+pub const MIN_TILE_WIDTH: u32 = 16;
+pub(crate) const EPS: f64 = 1e-9;
+
+#[derive(Debug)]
+pub enum StylusError {
+    Io(std::io::Error),
+    Parse(String),
+    Validation(Vec<String>),
+    Quota(String),
+    Png(String),
+    Ffmpeg(String),
+    Cli(String),
+}
+
+impl fmt::Display for StylusError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "io: {e}"),
+            Self::Parse(s) => write!(f, "parse: {s}"),
+            Self::Validation(errs) => write!(f, "validation: {}", errs.join("; ")),
+            Self::Quota(s) => write!(f, "quota: {s}"),
+            Self::Png(s) => write!(f, "png: {s}"),
+            Self::Ffmpeg(s) => write!(f, "ffmpeg: {s}"),
+            Self::Cli(s) => write!(f, "cli: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for StylusError {}
+
+impl From<std::io::Error> for StylusError {
+    fn from(e: std::io::Error) -> Self { Self::Io(e) }
+}
+
+fn canon_zero(v: f64) -> f64 { if v == 0.0 { 0.0 } else { v } }
+
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+pub struct Unit(f64);
+
+impl Unit {
+    pub const ZERO: Self = Self(0.0);
+    pub const ONE: Self = Self(1.0);
+    pub const HALF: Self = Self(0.5);
+
+    pub fn try_new(v: f64) -> Option<Self> {
+        (v.is_finite() && (0.0..=1.0).contains(&v)).then(|| Self(canon_zero(v)))
+    }
+
+    pub fn from_ratio(num: f64, den: f64) -> Option<Self> {
+        if !num.is_finite() || !den.is_finite() || den <= 0.0 { return None; }
+        let r = num / den;
+        (r.is_finite()).then(|| Self(canon_zero(r.clamp(0.0, 1.0))))
+    }
+
+    pub(crate) fn clamp_unit(v: f64) -> Self {
+        Self(canon_zero(v.clamp(0.0, 1.0)))
+    }
+
+    pub fn get(self) -> f64 { self.0 }
+    pub fn bits(self) -> u64 { self.0.to_bits() }
+
+    pub fn lerp(self, other: Self, t: Self) -> Self {
+        let u = t.0;
+        Self(canon_zero((self.0 * (1.0 - u) + other.0 * u).clamp(0.0, 1.0)))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UnitPoint {
+    pub x: Unit,
+    pub y: Unit,
+}
+
+impl UnitPoint {
+    pub const CENTER: Self = Self { x: Unit::HALF, y: Unit::HALF };
+
+    pub fn try_new(x: f64, y: f64) -> Option<Self> {
+        Some(Self { x: Unit::try_new(x)?, y: Unit::try_new(y)? })
+    }
+
+    pub fn lerp(self, other: Self, t: Unit) -> Self {
+        Self { x: self.x.lerp(other.x, t), y: self.y.lerp(other.y, t) }
+    }
+
+    pub fn dist(self, other: Self) -> f64 {
+        (other.x.get() - self.x.get()).hypot(other.y.get() - self.y.get())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+pub struct NonNeg(f64);
+
+impl NonNeg {
+    pub const ZERO: Self = Self(0.0);
+
+    pub fn try_new(v: f64) -> Option<Self> {
+        (v.is_finite() && v >= 0.0).then(|| Self(canon_zero(v)))
+    }
+
+    pub fn get(self) -> f64 { self.0 }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+pub struct PosF64(f64);
+
+impl PosF64 {
+    pub const ONE: Self = Self(1.0);
+
+    pub fn try_new(v: f64) -> Option<Self> {
+        (v.is_finite() && v > 0.0).then_some(Self(v))
+    }
+
+    pub fn get(self) -> f64 { self.0 }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+pub struct Zoom(f64);
+
+impl Zoom {
+    pub const ONE: Self = Self(1.0);
+
+    pub fn try_new(v: f64) -> Option<Self> {
+        (v.is_finite() && v >= 1.0).then_some(Self(v))
+    }
+
+    pub fn get(self) -> f64 { self.0 }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValidDims {
+    pub w: u32,
+    pub h: u32,
+}
+
+impl ValidDims {
+    pub fn try_new(w: u32, h: u32) -> Result<Self, StylusError> {
+        if !(2..=MAX_DIM).contains(&w) || !(2..=MAX_DIM).contains(&h) {
+            return Err(StylusError::Quota(format!("dimensions {w}x{h} outside [2, {MAX_DIM}]")));
+        }
+        Ok(Self { w, h })
+    }
+
+    pub fn even_for_video(self) -> Self {
+        Self { w: (self.w + (self.w & 1)).min(MAX_DIM), h: (self.h + (self.h & 1)).min(MAX_DIM) }
+    }
+
+    pub fn rgba_bytes(self) -> usize { self.w as usize * self.h as usize * 4 }
+    pub fn yuv420p_bytes(self) -> usize { (self.w as usize * self.h as usize * 3) / 2 }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Viewport {
+    pub x: Unit,
+    pub y: Unit,
+    pub w: Unit,
+    pub h: Unit,
+}
+
+impl Viewport {
+    pub const FULL: Self = Self { x: Unit::ZERO, y: Unit::ZERO, w: Unit::ONE, h: Unit::ONE };
+
+    pub fn is_identity(self) -> bool {
+        self.x.get().abs() < EPS
+            && self.y.get().abs() < EPS
+            && (self.w.get() - 1.0).abs() < EPS
+            && (self.h.get() - 1.0).abs() < EPS
+    }
+
+    pub fn bits(self) -> [u64; 4] {
+        [self.x.bits(), self.y.bits(), self.w.bits(), self.h.bits()]
+    }
+}
+
+pub(crate) fn smoother_step(u: Unit) -> Unit {
+    let c = u.get();
+    Unit::clamp_unit(c * c * c * (10.0 + c * (-15.0 + 6.0 * c)))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PointerParams {
+    pub fitts_a_sec: f64,
+    pub fitts_b_sec: f64,
+    pub min_move_sec: f64,
+    pub max_move_sec: f64,
+    pub default_target_frac: f64,
+    pub min_target_frac: f64,
+    pub impact_dwell_max_sec: f64,
+    pub impact_dwell_gap_frac: f64,
+    pub ripple_sec: f64,
+    pub dedup_eps_sec: f64,
+}
+
+impl Default for PointerParams {
+    fn default() -> Self {
+        Self {
+            fitts_a_sec: 0.14,
+            fitts_b_sec: 0.11,
+            min_move_sec: 0.16,
+            max_move_sec: 0.72,
+            default_target_frac: 1.0 / 20.0,
+            min_target_frac: 1e-4,
+            impact_dwell_max_sec: 0.08,
+            impact_dwell_gap_frac: 0.15,
+            ripple_sec: 0.42,
+            dedup_eps_sec: 1e-7,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraParams {
+    pub default_hold_sec: f64,
+    pub ramp_sec: f64,
+    pub snap_edges_frac: f64,
+    pub snap_edges_cap_frac: f64,
+    pub zoom_identity_eps: f64,
+    pub dedup_eps_sec: f64,
+}
+
+impl Default for CameraParams {
+    fn default() -> Self {
+        Self {
+            default_hold_sec: 1.2,
+            ramp_sec: 0.35,
+            snap_edges_frac: 0.25,
+            snap_edges_cap_frac: 0.45,
+            zoom_identity_eps: 1e-4,
+            dedup_eps_sec: 1e-7,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
-pub enum CoordSpace {
-    #[default]
-    Normalized,
-    Pixels,
-}
+pub enum CoordSpace { #[default] Normalized, Pixels }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PointerKind {
-    Move,
-    Down,
-    Up,
-    Click,
-    RightClick,
-    DoubleClick,
-    DragStart,
-    DragMove,
-    DragEnd,
-    Scroll,
-}
+pub enum PointerKind { Move, Click, DoubleClick, Refused }
 
 impl PointerKind {
-    pub fn is_click(&self) -> bool {
-        matches!(
-            self,
-            PointerKind::Click
-                | PointerKind::RightClick
-                | PointerKind::DoubleClick
-                | PointerKind::Down
-        )
-    }
-
-    pub fn is_press_event(&self) -> bool {
-        matches!(
-            self,
-            PointerKind::Click
-                | PointerKind::RightClick
-                | PointerKind::DoubleClick
-                | PointerKind::Down
-                | PointerKind::DragStart
-        )
-    }
+    pub fn is_impact(self) -> bool { !matches!(self, Self::Move) }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CursorShape {
-    #[default]
-    Arrow,
-    Hand,
-    Text,
-    Crosshair,
-    Hidden,
-}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TargetBox { pub x: f64, pub y: f64, pub w: PosF64, pub h: PosF64 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct TargetBox {
-    pub x: f64,
-    pub y: f64,
-    pub w: f64,
-    pub h: f64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PointerEvent {
-    pub t: f64,
-    pub x: f64,
-    pub y: f64,
+    pub t: NonNeg,
+    pub pos: UnitPoint,
     pub kind: PointerKind,
-    #[serde(default)]
-    pub cursor: Option<CursorShape>,
-    #[serde(default)]
     pub target_box: Option<TargetBox>,
-    #[serde(default)]
-    pub dx: Option<f64>,
-    #[serde(default)]
-    pub dy: Option<f64>,
+    pub drag_origin: Option<UnitPoint>,
 }
 
-fn d_true() -> bool {
-    true
-}
-fn d_fitts_a() -> f64 {
-    0.14
-}
-fn d_fitts_b() -> f64 {
-    0.11
-}
-fn d_min_move_dur() -> f64 {
-    0.16
-}
-fn d_max_move_dur() -> f64 {
-    0.72
-}
-fn d_arc_ratio() -> f64 {
-    0.08
-}
-fn d_move_dynamics() -> DynamicsDef {
-    DynamicsDef {
-        frequency: 4.5,
-        damping: 0.92,
-        response: 1.15,
+impl PointerEvent {
+    pub fn is_focus_event(&self) -> bool {
+        self.kind.is_impact() || self.drag_origin.is_some()
     }
-}
-fn d_near_click_dynamics() -> DynamicsDef {
-    DynamicsDef {
-        frequency: 7.5,
-        damping: 1.0,
-        response: 1.0,
-    }
-}
-fn d_drag_dynamics() -> DynamicsDef {
-    DynamicsDef {
-        frequency: 8.5,
-        damping: 1.0,
-        response: 1.0,
-    }
-}
-fn d_click_anchor_window() -> f64 {
-    0.18
-}
-fn d_press_lead() -> f64 {
-    0.06
-}
-fn d_press_scale() -> f64 {
-    0.82
-}
-fn d_press_dynamics() -> DynamicsDef {
-    DynamicsDef {
-        frequency: 6.0,
-        damping: 0.65,
-        response: -0.25,
-    }
-}
-fn d_tilt_max_deg() -> f64 {
-    12.0
-}
-fn d_tilt_dynamics() -> DynamicsDef {
-    DynamicsDef {
-        frequency: 5.0,
-        damping: 0.85,
-        response: 0.5,
-    }
-}
-fn d_motion_blur_samples() -> usize {
-    5
-}
-fn d_motion_blur_shutter() -> f64 {
-    0.45
-}
-fn d_idle_reveal_lead() -> f64 {
-    0.25
-}
-fn d_cursor_scale() -> f64 {
-    1.0
-}
-fn d_ripple_duration() -> f64 {
-    0.42
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct CameraKeyframe {
+    pub t: NonNeg,
+    pub focus: UnitPoint,
+    pub zoom: Zoom,
+    pub hold: NonNeg,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimedFrame {
+    pub t: NonNeg,
+    pub path: PathBuf,
+}
+
+pub fn derive_camera_keyframes(events: &[PointerEvent], zoom: Zoom, hold: NonNeg) -> Vec<CameraKeyframe> {
+    events.iter()
+        .filter(|e| e.is_focus_event())
+        .map(|e| CameraKeyframe { t: e.t, focus: e.pos, zoom, hold })
+        .collect()
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct MotionConfig {
-    #[serde(default = "d_true")]
-    pub synthesize_discrete: bool,
-    #[serde(default = "d_fitts_a")]
-    pub fitts_a: f64,
-    #[serde(default = "d_fitts_b")]
-    pub fitts_b: f64,
-    #[serde(default = "d_min_move_dur")]
-    pub min_move_dur: f64,
-    #[serde(default = "d_max_move_dur")]
-    pub max_move_dur: f64,
-    #[serde(default = "d_arc_ratio")]
-    pub arc_ratio: f64,
-    #[serde(default = "d_move_dynamics")]
-    pub move_dynamics: DynamicsDef,
-    #[serde(default = "d_near_click_dynamics")]
-    pub near_click_dynamics: DynamicsDef,
-    #[serde(default = "d_drag_dynamics")]
-    pub drag_dynamics: DynamicsDef,
-    #[serde(default = "d_true")]
-    pub zero_phase: bool,
-    #[serde(default = "d_click_anchor_window")]
-    pub click_anchor_window: f64,
-    #[serde(default = "d_press_lead")]
-    pub press_lead: f64,
-    #[serde(default = "d_press_scale")]
-    pub press_scale: f64,
-    #[serde(default = "d_press_dynamics")]
-    pub press_dynamics: DynamicsDef,
-    #[serde(default = "d_tilt_max_deg")]
-    pub tilt_max_deg: f64,
-    #[serde(default = "d_tilt_dynamics")]
-    pub tilt_dynamics: DynamicsDef,
-    #[serde(default = "d_motion_blur_samples")]
-    pub motion_blur_samples: usize,
-    #[serde(default = "d_motion_blur_shutter")]
-    pub motion_blur_shutter: f64,
-    #[serde(default)]
-    pub idle_hide_after: Option<f64>,
-    #[serde(default = "d_idle_reveal_lead")]
-    pub idle_reveal_lead: f64,
-    #[serde(default)]
-    pub loop_return: Option<f64>,
-    #[serde(default = "d_cursor_scale")]
-    pub cursor_scale: f64,
-    #[serde(default = "d_ripple_duration")]
-    pub ripple_duration: f64,
-    #[serde(default = "d_true")]
-    pub ripple_enabled: bool,
-}
+struct RawTargetBox { x: f64, y: f64, w: f64, h: f64 }
 
-impl Default for MotionConfig {
-    fn default() -> Self {
-        Self {
-            synthesize_discrete: d_true(),
-            fitts_a: d_fitts_a(),
-            fitts_b: d_fitts_b(),
-            min_move_dur: d_min_move_dur(),
-            max_move_dur: d_max_move_dur(),
-            arc_ratio: d_arc_ratio(),
-            move_dynamics: d_move_dynamics(),
-            near_click_dynamics: d_near_click_dynamics(),
-            drag_dynamics: d_drag_dynamics(),
-            zero_phase: d_true(),
-            click_anchor_window: d_click_anchor_window(),
-            press_lead: d_press_lead(),
-            press_scale: d_press_scale(),
-            press_dynamics: d_press_dynamics(),
-            tilt_max_deg: d_tilt_max_deg(),
-            tilt_dynamics: d_tilt_dynamics(),
-            motion_blur_samples: d_motion_blur_samples(),
-            motion_blur_shutter: d_motion_blur_shutter(),
-            idle_hide_after: None,
-            idle_reveal_lead: d_idle_reveal_lead(),
-            loop_return: None,
-            cursor_scale: d_cursor_scale(),
-            ripple_duration: d_ripple_duration(),
-            ripple_enabled: d_true(),
-        }
-    }
-}
-
-fn d_zoom_scale() -> f64 {
-    1.85
-}
-fn d_zoom_hold() -> f64 {
-    1.2
-}
-fn d_cluster_gap() -> f64 {
-    2.6
-}
-fn d_camera_dynamics() -> DynamicsDef {
-    DynamicsDef {
-        frequency: 1.6,
-        damping: 0.96,
-        response: 0.15,
-    }
-}
-fn d_snap_edges() -> f64 {
-    0.25
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CameraConfig {
-    #[serde(default = "d_true")]
-    pub auto_zoom: bool,
-    #[serde(default = "d_zoom_scale")]
-    pub zoom_scale: f64,
-    #[serde(default = "d_zoom_hold")]
-    pub zoom_hold: f64,
-    #[serde(default = "d_cluster_gap")]
-    pub cluster_gap: f64,
-    #[serde(default = "d_camera_dynamics")]
-    pub camera_dynamics: DynamicsDef,
-    #[serde(default = "d_snap_edges")]
-    pub snap_edges: f64,
+struct RawPointerEvent {
+    t: f64,
+    x: f64,
+    y: f64,
+    kind: PointerKind,
+    #[serde(default)] target_box: Option<RawTargetBox>,
+    #[serde(default)] drag_origin: Option<[f64; 2]>,
 }
 
-impl Default for CameraConfig {
-    fn default() -> Self {
-        Self {
-            auto_zoom: d_true(),
-            zoom_scale: d_zoom_scale(),
-            zoom_hold: d_zoom_hold(),
-            cluster_gap: d_cluster_gap(),
-            camera_dynamics: d_camera_dynamics(),
-            snap_edges: d_snap_edges(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct StylusConfig {
-    #[serde(default)]
-    pub motion: MotionConfig,
-    #[serde(default)]
-    pub camera: CameraConfig,
+struct RawCameraKeyframe {
+    t: f64,
+    x: f64,
+    y: f64,
+    zoom: f64,
+    #[serde(default)] hold: Option<f64>,
 }
 
-pub fn parse_events(text: &str) -> Result<Vec<PointerEvent>, String> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTimedFrame {
+    t: f64,
+    path: PathBuf,
+}
+
+fn parse_json_or_jsonl<T: DeserializeOwned>(text: &str, label: &str) -> Result<Vec<T>, StylusError> {
     let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
+    if trimmed.is_empty() { return Ok(Vec::new()); }
     if trimmed.starts_with('[') {
-        return serde_json::from_str::<Vec<PointerEvent>>(trimmed)
-            .map_err(|e| format!("parse JSON array: {e}"));
+        return serde_json::from_str::<Vec<T>>(trimmed).map_err(|e| StylusError::Parse(format!("{label}{e}")));
     }
-    let mut events = Vec::new();
-    for (idx, line) in text.lines().enumerate() {
-        let l = line.trim();
-        if l.is_empty() {
-            continue;
-        }
-        let ev = serde_json::from_str::<PointerEvent>(l)
-            .map_err(|e| format!("line {}: {e}", idx + 1))?;
-        events.push(ev);
-    }
-    Ok(events)
+    text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty())
+        .map(|(i, l)| serde_json::from_str::<T>(l.trim()).map_err(|e| StylusError::Parse(format!("{label}line {}: {e}", i + 1))))
+        .collect()
 }
 
-pub fn normalize_and_validate_events(
-    events: &[PointerEvent],
-    coords: CoordSpace,
-    dims: Option<(u32, u32)>,
-) -> Result<Vec<PointerEvent>, Vec<String>> {
-    let mut errors = Vec::new();
-    let scale = match coords {
-        CoordSpace::Normalized => None,
+fn resolve_scale(coords: CoordSpace, dims: Option<ValidDims>) -> Result<Option<(f64, f64)>, StylusError> {
+    match coords {
+        CoordSpace::Normalized => Ok(None),
         CoordSpace::Pixels => match dims {
-            Some((w, h)) if w > 0 && h > 0 => Some((w as f64, h as f64)),
-            _ => {
-                errors
-                    .push("pixels coordinate space requires positive --width and --height".into());
-                return Err(errors);
-            }
+            Some(d) => Ok(Some((d.w as f64, d.h as f64))),
+            None => Err(StylusError::Validation(vec!["pixels coordinate space requires --width and --height".into()])),
         },
-    };
+    }
+}
 
-    let mut out = Vec::with_capacity(events.len());
-    for (idx, ev) in events.iter().enumerate() {
-        if !ev.t.is_finite() || ev.t < 0.0 {
-            errors.push(format!("event[{idx}]: `t` must be finite and >= 0"));
-        }
-        if !ev.x.is_finite() || !ev.y.is_finite() {
-            errors.push(format!("event[{idx}]: `x` and `y` must be finite"));
-        }
-        if ev.dx.is_some_and(|v| !v.is_finite()) || ev.dy.is_some_and(|v| !v.is_finite()) {
-            errors.push(format!("event[{idx}]: `dx` and `dy` must be finite"));
-        }
-        if let Some(tb) = ev.target_box
-            && (!tb.x.is_finite()
-                || !tb.y.is_finite()
-                || !tb.w.is_finite()
-                || !tb.h.is_finite()
-                || tb.w <= 0.0
-                || tb.h <= 0.0)
-        {
-            errors.push(format!(
-                "event[{idx}]: `target_box` must have finite coordinates and positive `w`, `h`"
-            ));
-        }
+fn parse_point(x: f64, y: f64, scale: Option<(f64, f64)>, ctx: &str, errors: &mut Vec<String>) -> Option<UnitPoint> {
+    let (nx, ny) = match scale { Some((w, h)) => (x / w, y / h), None => (x, y) };
+    match UnitPoint::try_new(nx, ny) {
+        Some(p) => Some(p),
+        None => { errors.push(format!("{ctx}: ({nx}, {ny}) outside [0, 1]")); None }
+    }
+}
 
-        let mut norm = ev.clone();
-        if let Some((w, h)) = scale {
-            norm.x /= w;
-            norm.y /= h;
-            if let Some(tb) = &mut norm.target_box {
-                tb.x /= w;
-                tb.y /= h;
-                tb.w /= w;
-                tb.h /= h;
+pub fn parse_pointer_events(text: &str, coords: CoordSpace, dims: Option<ValidDims>) -> Result<Vec<PointerEvent>, StylusError> {
+    let raw: Vec<RawPointerEvent> = parse_json_or_jsonl(text, "")?;
+    let scale = resolve_scale(coords, dims)?;
+    let (mut errors, mut out) = (Vec::new(), Vec::with_capacity(raw.len()));
+    for (i, r) in raw.into_iter().enumerate() {
+        let t = NonNeg::try_new(r.t).or_else(|| { errors.push(format!("event[{i}].t")); None });
+        let pos = parse_point(r.x, r.y, scale, &format!("event[{i}]"), &mut errors);
+        let drag_origin = match r.drag_origin {
+            Some([ox, oy]) => parse_point(ox, oy, scale, &format!("event[{i}].drag_origin"), &mut errors),
+            None => None,
+        };
+        let target_box = match r.target_box {
+            Some(tb) => {
+                let (bx, by, bw, bh) = match scale {
+                    Some((w, h)) => (tb.x / w, tb.y / h, tb.w / w, tb.h / h),
+                    None => (tb.x, tb.y, tb.w, tb.h),
+                };
+                match (bx.is_finite(), by.is_finite(), PosF64::try_new(bw), PosF64::try_new(bh)) {
+                    (true, true, Some(w), Some(h)) => Some(TargetBox { x: bx, y: by, w, h }),
+                    _ => { errors.push(format!("event[{i}].target_box")); None }
+                }
             }
+            None => None,
+        };
+        if let (Some(t), Some(pos)) = (t, pos) {
+            out.push(PointerEvent { t, pos, kind: r.kind, target_box, drag_origin });
         }
-
-        if norm.x.is_finite()
-            && norm.y.is_finite()
-            && (!(0.0..=1.0).contains(&norm.x) || !(0.0..=1.0).contains(&norm.y))
-        {
-            errors.push(format!(
-                "event[{idx}]: normalized coordinates ({}, {}) must lie within [0.0, 1.0]",
-                norm.x, norm.y
-            ));
-        }
-
-        out.push(norm);
     }
-
-    if !errors.is_empty() {
-        return Err(errors);
-    }
-
-    out.sort_by(|a, b| a.t.total_cmp(&b.t));
+    if !errors.is_empty() { return Err(StylusError::Validation(errors)); }
+    out.sort_by(|a, b| a.t.get().total_cmp(&b.t.get()));
     Ok(out)
 }
 
-fn check_non_neg(v: f64, name: &str, errors: &mut Vec<String>) {
-    if !v.is_finite() || v < 0.0 {
-        errors.push(format!("{name} must be finite and >= 0"));
-    }
-}
-
-pub fn validate_config(cfg: &StylusConfig) -> Result<(), Vec<String>> {
-    let mut errors = Vec::new();
-    let m = &cfg.motion;
-    let c = &cfg.camera;
-
-    for (name, def) in [
-        ("motion.move_dynamics", m.move_dynamics),
-        ("motion.near_click_dynamics", m.near_click_dynamics),
-        ("motion.drag_dynamics", m.drag_dynamics),
-        ("motion.press_dynamics", m.press_dynamics),
-        ("motion.tilt_dynamics", m.tilt_dynamics),
-        ("camera.camera_dynamics", c.camera_dynamics),
-    ] {
-        if !def.is_valid() {
-            errors.push(format!(
-                "{name} must have finite response and finite non-negative frequency and damping"
-            ));
+pub fn parse_camera_keyframes(text: &str, coords: CoordSpace, dims: Option<ValidDims>, default_hold: NonNeg) -> Result<Vec<CameraKeyframe>, StylusError> {
+    let raw: Vec<RawCameraKeyframe> = parse_json_or_jsonl(text, "camera ")?;
+    let scale = resolve_scale(coords, dims)?;
+    let (mut errors, mut out) = (Vec::new(), Vec::with_capacity(raw.len()));
+    for (i, r) in raw.into_iter().enumerate() {
+        let t = NonNeg::try_new(r.t).or_else(|| { errors.push(format!("camera[{i}].t")); None });
+        let focus = parse_point(r.x, r.y, scale, &format!("camera[{i}]"), &mut errors);
+        let zoom = Zoom::try_new(r.zoom).or_else(|| { errors.push(format!("camera[{i}].zoom")); None });
+        let hold = match r.hold {
+            Some(h) => NonNeg::try_new(h).or_else(|| { errors.push(format!("camera[{i}].hold")); None }),
+            None => Some(default_hold),
+        };
+        if let (Some(t), Some(focus), Some(zoom), Some(hold)) = (t, focus, zoom, hold) {
+            out.push(CameraKeyframe { t, focus, zoom, hold });
         }
     }
+    if !errors.is_empty() { return Err(StylusError::Validation(errors)); }
+    out.sort_by(|a, b| a.t.get().total_cmp(&b.t.get()));
+    Ok(out)
+}
 
-    check_non_neg(m.fitts_a, "motion.fitts_a", &mut errors);
-    check_non_neg(m.fitts_b, "motion.fitts_b", &mut errors);
-    check_non_neg(m.min_move_dur, "motion.min_move_dur", &mut errors);
-    check_non_neg(m.max_move_dur, "motion.max_move_dur", &mut errors);
-    if m.min_move_dur.is_finite() && m.max_move_dur.is_finite() && m.max_move_dur < m.min_move_dur {
-        errors.push("motion.max_move_dur must be >= motion.min_move_dur".into());
+pub fn parse_frame_manifest(text: &str, base_dir: Option<&Path>) -> Result<Vec<TimedFrame>, StylusError> {
+    let raw: Vec<RawTimedFrame> = parse_json_or_jsonl(text, "manifest ")?;
+    if raw.is_empty() { return Err(StylusError::Validation(vec!["manifest empty".into()])); }
+    let (mut errors, mut out) = (Vec::new(), Vec::with_capacity(raw.len()));
+    for (i, r) in raw.into_iter().enumerate() {
+        let t = NonNeg::try_new(r.t).or_else(|| { errors.push(format!("frame[{i}].t")); None });
+        if r.path.as_os_str().is_empty() { errors.push(format!("frame[{i}].path")); continue; }
+        let path = if r.path.is_relative() {
+            match base_dir { Some(dir) => dir.join(r.path), None => r.path }
+        } else { r.path };
+        if let Some(t) = t { out.push(TimedFrame { t, path }); }
     }
-    check_non_neg(m.arc_ratio, "motion.arc_ratio", &mut errors);
-    check_non_neg(
-        m.click_anchor_window,
-        "motion.click_anchor_window",
-        &mut errors,
-    );
-    check_non_neg(m.press_lead, "motion.press_lead", &mut errors);
-    if !m.press_scale.is_finite() || m.press_scale <= 0.1 || m.press_scale > 2.0 {
-        errors.push("motion.press_scale must lie in (0.1, 2.0]".into());
-    }
-    check_non_neg(m.tilt_max_deg, "motion.tilt_max_deg", &mut errors);
-    if m.motion_blur_samples < 1 {
-        errors.push("motion.motion_blur_samples must be >= 1".into());
-    }
-    check_non_neg(
-        m.motion_blur_shutter,
-        "motion.motion_blur_shutter",
-        &mut errors,
-    );
-    if let Some(v) = m.idle_hide_after {
-        check_non_neg(v, "motion.idle_hide_after", &mut errors);
-    }
-    check_non_neg(m.idle_reveal_lead, "motion.idle_reveal_lead", &mut errors);
-    if let Some(v) = m.loop_return {
-        check_non_neg(v, "motion.loop_return", &mut errors);
-    }
-    if !m.cursor_scale.is_finite() || m.cursor_scale <= 0.0 {
-        errors.push("motion.cursor_scale must be finite and > 0".into());
-    }
-    check_non_neg(m.ripple_duration, "motion.ripple_duration", &mut errors);
-
-    if !c.zoom_scale.is_finite() || c.zoom_scale < 1.0 {
-        errors.push("camera.zoom_scale must be finite and >= 1.0".into());
-    }
-    check_non_neg(c.zoom_hold, "camera.zoom_hold", &mut errors);
-    check_non_neg(c.cluster_gap, "camera.cluster_gap", &mut errors);
-    check_non_neg(c.snap_edges, "camera.snap_edges", &mut errors);
-
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors)
-    }
+    if !errors.is_empty() { return Err(StylusError::Validation(errors)); }
+    out.sort_by(|a, b| a.t.get().total_cmp(&b.t.get()));
+    Ok(out)
 }

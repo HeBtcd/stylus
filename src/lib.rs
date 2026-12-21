@@ -1,21 +1,23 @@
 pub mod camera;
-pub use dynamics;
 pub mod model;
+pub mod pointer;
 pub mod render;
-pub mod synthesize;
-pub mod track;
 pub mod video;
 
 pub use camera::{CameraFrame, CameraTrack, place_viewport};
-pub use dynamics::{DynamicsDef, DynamicsPrecision, DynamicsState, kick, step, try_stop};
 pub use model::{
-    CameraConfig, CoordSpace, CursorShape, MotionConfig, PointerEvent, PointerKind, StylusConfig,
-    TargetBox, normalize_and_validate_events, parse_events, validate_config,
+    CameraKeyframe, CameraParams, CoordSpace, DEFAULT_COLS, DEFAULT_CURSOR_SCALE, DEFAULT_FPS,
+    DEFAULT_STEP_DURATION_SEC, DEFAULT_TILE_WIDTH, DEFAULT_ZOOM_SCALE, MAX_DIM, MAX_FPS,
+    MAX_FRAMES, MIN_TILE_WIDTH, NonNeg, PointerEvent, PointerKind, PointerParams, PosF64,
+    StylusError, TargetBox, TimedFrame, Unit, UnitPoint, ValidDims, Viewport, Zoom,
+    derive_camera_keyframes, parse_camera_keyframes, parse_frame_manifest, parse_pointer_events,
 };
-pub use render::{blank_canvas, compose_frame_grid, composite_frame, crop_and_scale_rgba};
-pub use synthesize::synthesize_discrete_moves;
-pub use track::{PointerFrame, PointerTrack};
+pub use pointer::{PointerFrame, PointerTrack, PointerVisualKey};
+pub use render::{
+    blank_canvas, compose_frame_grid, composite_frame, composite_frame_into, crop_and_scale_into,
+    crop_and_scale_rgba, overlay_pointer_into, rgba_to_yuv420p_into,
+};
 pub use video::{
-    RenderSummary, VideoInfo, VideoSource, collect_frame_sequence, extract_video_frame,
-    load_png_rgba, probe_video, render_video_stream,
+    FrameSink, MemorySink, RenderStats, RenderSummary, VideoSource, collect_frame_sequence,
+    collect_timed_frames, load_png_rgba, render_to_sink, render_video_stream, timed_frame_index_at,
 };
