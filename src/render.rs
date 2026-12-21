@@ -1,4 +1,4 @@
-use crate::model::{PosF64, ValidDims, Viewport};
+use crate::model::{PointerKind, PosF64, ValidDims, Viewport};
 use crate::pointer::PointerFrame;
 use std::sync::OnceLock;
 use tiny_skia::{Color, Pixmap};
@@ -307,22 +307,25 @@ pub fn overlay_pointer_into(out: &mut [u8], dst_dims: ValidDims, viewport: Viewp
         emit(DrawOp::Disc { cx: vx, cy: vy, r: halo_r, rgb: DRAG_HALO_RGB, alpha: DRAG_HALO_FILL_ALPHA });
         emit(DrawOp::Ring { cx: vx, cy: vy, r: halo_r, w: (DRAG_TETHER_W * bs).max(DRAG_TETHER_MIN_W), rgb: DRAG_HALO_RGB, alpha: DRAG_HALO_RING_ALPHA });
     }
-    if let Some(p) = pf.click_progress {
+    for imp in &pf.active_impacts {
+        let (ix_f, iy_f) = to_px(imp.x, imp.y);
+        let (ix, iy) = (ix_f as f32, iy_f as f32);
+        let p = imp.progress;
         let a = (1.0 - p.powf(RIPPLE_FADE_EXP)).clamp(0.0, 1.0) as f32;
         let eased = (1.0 - (1.0 - p).powi(3)) as f32;
-        if pf.refused && a > MIN_COV {
+        if imp.kind == PointerKind::Refused && a > MIN_COV {
             let (w, h) = ((REFUSED_W * bs).max(REFUSED_MIN_W), REFUSED_CROSS_HALF * bs);
-            emit(DrawOp::Ring { cx: vx, cy: vy, r: (REFUSED_R0 + REFUSED_R_DELTA * eased) * bs, w, rgb: REFUSED_RGB, alpha: REFUSED_ALPHA * a });
-            emit(DrawOp::Segment { x0: vx - h, y0: vy - h, x1: vx + h, y1: vy + h, w, dashed: false, rgb: REFUSED_RGB, alpha: REFUSED_ALPHA * a });
-            emit(DrawOp::Segment { x0: vx + h, y0: vy - h, x1: vx - h, y1: vy + h, w, dashed: false, rgb: REFUSED_RGB, alpha: REFUSED_ALPHA * a });
+            emit(DrawOp::Ring { cx: ix, cy: iy, r: (REFUSED_R0 + REFUSED_R_DELTA * eased) * bs, w, rgb: REFUSED_RGB, alpha: REFUSED_ALPHA * a });
+            emit(DrawOp::Segment { x0: ix - h, y0: iy - h, x1: ix + h, y1: iy + h, w, dashed: false, rgb: REFUSED_RGB, alpha: REFUSED_ALPHA * a });
+            emit(DrawOp::Segment { x0: ix + h, y0: iy - h, x1: ix - h, y1: iy + h, w, dashed: false, rgb: REFUSED_RGB, alpha: REFUSED_ALPHA * a });
         } else if a > MIN_COV {
             let w = (RIPPLE_W * bs).max(RIPPLE_MIN_W);
-            emit(DrawOp::Ring { cx: vx, cy: vy, r: (RIPPLE_R0 + RIPPLE_R_DELTA * eased) * bs, w, rgb: RIPPLE_RGB, alpha: RIPPLE_ALPHA * a });
-            if pf.double_click && p > DOUBLE_CLICK_DELAY {
+            emit(DrawOp::Ring { cx: ix, cy: iy, r: (RIPPLE_R0 + RIPPLE_R_DELTA * eased) * bs, w, rgb: RIPPLE_RGB, alpha: RIPPLE_ALPHA * a });
+            if imp.kind == PointerKind::DoubleClick && p > DOUBLE_CLICK_DELAY {
                 let p2 = ((p - DOUBLE_CLICK_DELAY) / (1.0 - DOUBLE_CLICK_DELAY)).clamp(0.0, 1.0);
                 let a2 = ((1.0 - p2.powf(RIPPLE_FADE_EXP)) * RIPPLE_ALPHA as f64).clamp(0.0, 1.0) as f32;
                 let e2 = (1.0 - (1.0 - p2).powi(3)) as f32;
-                if a2 > MIN_COV { emit(DrawOp::Ring { cx: vx, cy: vy, r: (RIPPLE_R0 + RIPPLE_R_DELTA * e2) * bs, w, rgb: RIPPLE_RGB, alpha: a2 }); }
+                if a2 > MIN_COV { emit(DrawOp::Ring { cx: ix, cy: iy, r: (RIPPLE_R0 + RIPPLE_R_DELTA * e2) * bs, w, rgb: RIPPLE_RGB, alpha: a2 }); }
             }
         }
     }

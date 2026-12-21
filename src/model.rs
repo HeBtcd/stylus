@@ -5,15 +5,20 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 pub const MAX_DIM: u32 = 8192;
-pub const MAX_FRAMES: usize = 36_000;
+const MAX_DURATION_SEC_AT_60FPS: usize = 600;
+const BASE_QUOTA_FPS: usize = 60;
+pub const MAX_FRAMES: usize = MAX_DURATION_SEC_AT_60FPS * BASE_QUOTA_FPS;
 pub const MAX_FPS: f64 = 240.0;
 pub const DEFAULT_ZOOM_SCALE: f64 = 1.85;
 pub const DEFAULT_CURSOR_SCALE: f64 = 1.0;
 pub const DEFAULT_STEP_DURATION_SEC: f64 = 0.5;
 pub const DEFAULT_FPS: f64 = 60.0;
+pub const DEFAULT_FPS_STR: &str = "60";
 pub const DEFAULT_COLS: u32 = 4;
 pub const DEFAULT_TILE_WIDTH: u32 = 480;
 pub const MIN_TILE_WIDTH: u32 = 16;
+const MAX_DECIMAL_PLACES: u32 = 6;
+const FPS_RATIONAL_DEN_LIMIT: u32 = 100_000;
 pub(crate) const EPS: f64 = 1e-9;
 
 #[derive(Debug)]
@@ -48,6 +53,191 @@ impl From<std::io::Error> for StylusError {
 }
 
 fn canon_zero(v: f64) -> f64 { if v == 0.0 { 0.0 } else { v } }
+
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.max(1)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameRate {
+    pub num: u32,
+    pub den: u32,
+}
+
+impl FrameRate {
+    pub const DEFAULT: Self = Self { num: 60, den: 1 };
+
+    pub fn try_new(num: u32, den: u32) -> Result<Self, StylusError> {
+        if num == 0 || den == 0 {
+            return Err(StylusError::Cli("frame rate numerator and denominator must be > 0".into()));
+        }
+        let g = gcd_u128(num as u128, den as u128);
+        let rn = (num as u128 / g) as u32;
+        let rd = (den as u128 / g) as u32;
+        let rate = Self { num: rn, den: rd };
+        if rate.as_f64() > MAX_FPS + EPS {
+            return Err(StylusError::Quota(format!("fps {} > {MAX_FPS}", rate.as_f64())));
+        }
+        Ok(rate)
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, StylusError> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return Err(StylusError::Cli("empty frame rate".into()));
+        }
+        if let Some((ns, ds)) = s.split_once('/') {
+            let n = ns.trim().parse::<u32>().map_err(|_| StylusError::Cli(format!("invalid fps numerator `{ns}`")))?;
+            let d = ds.trim().parse::<u32>().map_err(|_| StylusError::Cli(format!("invalid fps denominator `{ds}`")))?;
+            return Self::try_new(n, d);
+        }
+        if let Some((int_s, frac_s)) = s.split_once('.') {
+            if int_s.is_empty() || frac_s.is_empty() || !int_s.chars().all(|c| c.is_ascii_digit()) || !frac_s.chars().all(|c| c.is_ascii_digit()) {
+                return Err(StylusError::Cli(format!("invalid frame rate `{raw}`")));
+            }
+            let trim_frac = frac_s.trim_end_matches('0');
+            if trim_frac.is_empty() {
+                let n = int_s.parse::<u32>().map_err(|_| StylusError::Cli(format!("invalid frame rate `{raw}`")))?;
+                return Self::try_new(n, 1);
+            }
+            if trim_frac.len() as u32 <= MAX_DECIMAL_PLACES {
+                let scale = 10u128.pow(trim_frac.len() as u32);
+                let int_v = int_s.parse::<u128>().map_err(|_| StylusError::Cli(format!("invalid frame rate `{raw}`")))?;
+                let frac_v = trim_frac.parse::<u128>().map_err(|_| StylusError::Cli(format!("invalid frame rate `{raw}`")))?;
+                let raw_n = int_v.checked_mul(scale).and_then(|v| v.checked_add(frac_v))
+                    .ok_or_else(|| StylusError::Cli(format!("frame rate overflow `{raw}`")))?;
+                let g = gcd_u128(raw_n, scale);
+                let (rn, rd) = (raw_n / g, scale / g);
+                if rn <= u32::MAX as u128 && rd <= u32::MAX as u128 {
+                    return Self::try_new(rn as u32, rd as u32);
+                }
+            }
+            let v = s.parse::<f64>().map_err(|_| StylusError::Cli(format!("invalid frame rate `{raw}`")))?;
+            return Self::from_f64(v);
+        }
+        let n = s.parse::<u32>().map_err(|_| StylusError::Cli(format!("invalid frame rate `{raw}`")))?;
+        Self::try_new(n, 1)
+    }
+
+    pub fn from_f64(v: f64) -> Result<Self, StylusError> {
+        if !v.is_finite() || v <= 0.0 {
+            return Err(StylusError::Cli("--fps must be finite and > 0".into()));
+        }
+        if v > MAX_FPS + EPS {
+            return Err(StylusError::Quota(format!("fps {v} > {MAX_FPS}")));
+        }
+        let rounded = v.round();
+        if (v - rounded).abs() < 1e-6 && rounded >= 1.0 && rounded <= u32::MAX as f64 {
+            return Self::try_new(rounded as u32, 1);
+        }
+        let den = FPS_RATIONAL_DEN_LIMIT as u128;
+        let num = (v * den as f64).round() as u128;
+        let g = gcd_u128(num, den);
+        Self::try_new((num / g) as u32, (den / g) as u32)
+    }
+
+    pub fn as_f64(self) -> f64 { self.num as f64 / self.den as f64 }
+
+    pub fn ffmpeg_arg(self) -> String {
+        if self.den == 1 { format!("{}", self.num) } else { format!("{}/{}", self.num, self.den) }
+    }
+
+    pub fn frame_time(self, idx: usize) -> NonNeg {
+        NonNeg::try_new((idx as f64 * self.den as f64) / self.num as f64).unwrap_or(NonNeg::ZERO)
+    }
+}
+
+impl fmt::Display for FrameRate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.ffmpeg_arg())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct OutputSchedule {
+    pub requested_duration: NonNeg,
+    pub fps: FrameRate,
+    pub frame_count: usize,
+    pub last_sample_time: NonNeg,
+    pub encoded_duration: NonNeg,
+    pub src_dims: ValidDims,
+    pub dst_dims: ValidDims,
+}
+
+impl OutputSchedule {
+    pub fn build(requested_duration: NonNeg, fps: FrameRate, src_dims: ValidDims) -> Result<Self, StylusError> {
+        if fps.as_f64() > MAX_FPS + EPS {
+            return Err(StylusError::Quota(format!("fps {} > {MAX_FPS}", fps.as_f64())));
+        }
+        let raw_n = (requested_duration.get() * fps.num as f64 / fps.den as f64).round();
+        if !raw_n.is_finite() || raw_n > MAX_FRAMES as f64 {
+            return Err(StylusError::Quota(format!("frames {raw_n} > {MAX_FRAMES}")));
+        }
+        let frame_count = raw_n.max(1.0) as usize;
+        let last_sample_time = fps.frame_time(frame_count - 1);
+        let encoded_duration = fps.frame_time(frame_count);
+        let dst_dims = src_dims.even_for_video();
+        Ok(Self { requested_duration, fps, frame_count, last_sample_time, encoded_duration, src_dims, dst_dims })
+    }
+
+    pub fn sample_time(&self, frame_idx: usize) -> Result<NonNeg, StylusError> {
+        if frame_idx >= self.frame_count {
+            return Err(StylusError::Validation(vec![format!("frame index {frame_idx} out of range [0, {})", self.frame_count)]));
+        }
+        Ok(self.fps.frame_time(frame_idx))
+    }
+
+    pub fn first_sample_at_or_after(&self, t: f64) -> Option<usize> {
+        if !t.is_finite() || t < -EPS { return None; }
+        let target = t.max(0.0);
+        let est = ((target * self.fps.num as f64 / self.fps.den as f64) - EPS).ceil().max(0.0);
+        let mut idx = (est as usize).min(self.frame_count);
+        while idx > 0 && self.fps.frame_time(idx - 1).get() + EPS >= target {
+            idx -= 1;
+        }
+        while idx < self.frame_count && self.fps.frame_time(idx).get() + EPS < target {
+            idx += 1;
+        }
+        (idx < self.frame_count).then_some(idx)
+    }
+
+    pub fn active_frame_range(&self, start_t: f64, end_t_excl: f64) -> Option<(usize, usize)> {
+        if !start_t.is_finite() || !end_t_excl.is_finite() || end_t_excl <= start_t + EPS {
+            return None;
+        }
+        let first = self.first_sample_at_or_after(start_t)?;
+        if self.fps.frame_time(first).get() >= end_t_excl - EPS {
+            return None;
+        }
+        let est_end = ((end_t_excl * self.fps.num as f64 / self.fps.den as f64) + EPS).floor().max(first as f64);
+        let mut last = (est_end as usize).min(self.frame_count - 1);
+        while last > first && self.fps.frame_time(last).get() >= end_t_excl - EPS {
+            last -= 1;
+        }
+        while last + 1 < self.frame_count && self.fps.frame_time(last + 1).get() < end_t_excl - EPS {
+            last += 1;
+        }
+        Some((first, last))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraSource { Explicit, AutoDerived, None }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedPolicy {
+    pub synthesize: bool,
+    pub auto_zoom: bool,
+    pub camera_source: CameraSource,
+    pub fps: FrameRate,
+    pub fps_source: String,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 pub struct Unit(f64);
@@ -102,7 +292,8 @@ impl UnitPoint {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct NonNeg(f64);
 
 impl NonNeg {
@@ -141,7 +332,7 @@ impl Zoom {
     pub fn get(self) -> f64 { self.0 }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidDims {
     pub w: u32,
     pub h: u32,
@@ -183,6 +374,12 @@ impl Viewport {
 
     pub fn bits(self) -> [u64; 4] {
         [self.x.bits(), self.y.bits(), self.w.bits(), self.h.bits()]
+    }
+
+    pub fn contains_point(self, x: f64, y: f64) -> bool {
+        let (x0, y0) = (self.x.get(), self.y.get());
+        let (x1, y1) = (x0 + self.w.get(), y0 + self.h.get());
+        x >= x0 - EPS && x <= x1 + EPS && y >= y0 - EPS && y <= y1 + EPS
     }
 }
 
@@ -249,7 +446,7 @@ impl Default for CameraParams {
 #[serde(rename_all = "snake_case")]
 pub enum CoordSpace { #[default] Normalized, Pixels }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PointerKind { Move, Click, DoubleClick, Refused }
 
@@ -262,6 +459,8 @@ pub struct TargetBox { pub x: f64, pub y: f64, pub w: PosF64, pub h: PosF64 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PointerEvent {
+    pub source_index: usize,
+    pub source_line: Option<usize>,
     pub t: NonNeg,
     pub pos: UnitPoint,
     pub kind: PointerKind,
@@ -277,6 +476,8 @@ impl PointerEvent {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CameraKeyframe {
+    pub source_index: usize,
+    pub source_line: Option<usize>,
     pub t: NonNeg,
     pub focus: UnitPoint,
     pub zoom: Zoom,
@@ -289,10 +490,30 @@ pub struct TimedFrame {
     pub path: PathBuf,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManifestIssueKind { StartsAfterZero, DuplicateTimestamp, OutOfOrder }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManifestIssue {
+    pub kind: ManifestIssueKind,
+    pub frame_index: usize,
+    pub source_line: Option<usize>,
+    pub t: f64,
+    pub message: String,
+}
+
 pub fn derive_camera_keyframes(events: &[PointerEvent], zoom: Zoom, hold: NonNeg) -> Vec<CameraKeyframe> {
     events.iter()
         .filter(|e| e.is_focus_event())
-        .map(|e| CameraKeyframe { t: e.t, focus: e.pos, zoom, hold })
+        .map(|e| CameraKeyframe {
+            source_index: e.source_index,
+            source_line: e.source_line,
+            t: e.t,
+            focus: e.pos,
+            zoom,
+            hold,
+        })
         .collect()
 }
 
@@ -328,14 +549,20 @@ struct RawTimedFrame {
     path: PathBuf,
 }
 
-fn parse_json_or_jsonl<T: DeserializeOwned>(text: &str, label: &str) -> Result<Vec<T>, StylusError> {
+fn parse_json_or_jsonl<T: DeserializeOwned>(text: &str, label: &str) -> Result<Vec<(Option<usize>, T)>, StylusError> {
     let trimmed = text.trim();
     if trimmed.is_empty() { return Ok(Vec::new()); }
     if trimmed.starts_with('[') {
-        return serde_json::from_str::<Vec<T>>(trimmed).map_err(|e| StylusError::Parse(format!("{label}{e}")));
+        let items = serde_json::from_str::<Vec<T>>(trimmed).map_err(|e| StylusError::Parse(format!("{label}{e}")))?;
+        return Ok(items.into_iter().map(|v| (None, v)).collect());
     }
     text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty())
-        .map(|(i, l)| serde_json::from_str::<T>(l.trim()).map_err(|e| StylusError::Parse(format!("{label}line {}: {e}", i + 1))))
+        .map(|(i, l)| {
+            let line_no = i + 1;
+            serde_json::from_str::<T>(l.trim())
+                .map(|v| (Some(line_no), v))
+                .map_err(|e| StylusError::Parse(format!("{label}line {line_no}: {e}")))
+        })
         .collect()
 }
 
@@ -358,10 +585,10 @@ fn parse_point(x: f64, y: f64, scale: Option<(f64, f64)>, ctx: &str, errors: &mu
 }
 
 pub fn parse_pointer_events(text: &str, coords: CoordSpace, dims: Option<ValidDims>) -> Result<Vec<PointerEvent>, StylusError> {
-    let raw: Vec<RawPointerEvent> = parse_json_or_jsonl(text, "")?;
+    let raw: Vec<(Option<usize>, RawPointerEvent)> = parse_json_or_jsonl(text, "")?;
     let scale = resolve_scale(coords, dims)?;
     let (mut errors, mut out) = (Vec::new(), Vec::with_capacity(raw.len()));
-    for (i, r) in raw.into_iter().enumerate() {
+    for (i, (source_line, r)) in raw.into_iter().enumerate() {
         let t = NonNeg::try_new(r.t).or_else(|| { errors.push(format!("event[{i}].t")); None });
         let pos = parse_point(r.x, r.y, scale, &format!("event[{i}]"), &mut errors);
         let drag_origin = match r.drag_origin {
@@ -382,19 +609,19 @@ pub fn parse_pointer_events(text: &str, coords: CoordSpace, dims: Option<ValidDi
             None => None,
         };
         if let (Some(t), Some(pos)) = (t, pos) {
-            out.push(PointerEvent { t, pos, kind: r.kind, target_box, drag_origin });
+            out.push(PointerEvent { source_index: i, source_line, t, pos, kind: r.kind, target_box, drag_origin });
         }
     }
     if !errors.is_empty() { return Err(StylusError::Validation(errors)); }
-    out.sort_by(|a, b| a.t.get().total_cmp(&b.t.get()));
+    out.sort_by(|a, b| a.t.get().total_cmp(&b.t.get()).then_with(|| a.source_index.cmp(&b.source_index)));
     Ok(out)
 }
 
 pub fn parse_camera_keyframes(text: &str, coords: CoordSpace, dims: Option<ValidDims>, default_hold: NonNeg) -> Result<Vec<CameraKeyframe>, StylusError> {
-    let raw: Vec<RawCameraKeyframe> = parse_json_or_jsonl(text, "camera ")?;
+    let raw: Vec<(Option<usize>, RawCameraKeyframe)> = parse_json_or_jsonl(text, "camera ")?;
     let scale = resolve_scale(coords, dims)?;
     let (mut errors, mut out) = (Vec::new(), Vec::with_capacity(raw.len()));
-    for (i, r) in raw.into_iter().enumerate() {
+    for (i, (source_line, r)) in raw.into_iter().enumerate() {
         let t = NonNeg::try_new(r.t).or_else(|| { errors.push(format!("camera[{i}].t")); None });
         let focus = parse_point(r.x, r.y, scale, &format!("camera[{i}]"), &mut errors);
         let zoom = Zoom::try_new(r.zoom).or_else(|| { errors.push(format!("camera[{i}].zoom")); None });
@@ -403,27 +630,61 @@ pub fn parse_camera_keyframes(text: &str, coords: CoordSpace, dims: Option<Valid
             None => Some(default_hold),
         };
         if let (Some(t), Some(focus), Some(zoom), Some(hold)) = (t, focus, zoom, hold) {
-            out.push(CameraKeyframe { t, focus, zoom, hold });
+            out.push(CameraKeyframe { source_index: i, source_line, t, focus, zoom, hold });
         }
     }
     if !errors.is_empty() { return Err(StylusError::Validation(errors)); }
-    out.sort_by(|a, b| a.t.get().total_cmp(&b.t.get()));
+    out.sort_by(|a, b| a.t.get().total_cmp(&b.t.get()).then_with(|| a.source_index.cmp(&b.source_index)));
     Ok(out)
 }
 
-pub fn parse_frame_manifest(text: &str, base_dir: Option<&Path>) -> Result<Vec<TimedFrame>, StylusError> {
-    let raw: Vec<RawTimedFrame> = parse_json_or_jsonl(text, "manifest ")?;
+pub fn parse_frame_manifest(text: &str, base_dir: Option<&Path>) -> Result<(Vec<TimedFrame>, Vec<ManifestIssue>), StylusError> {
+    let raw: Vec<(Option<usize>, RawTimedFrame)> = parse_json_or_jsonl(text, "manifest ")?;
     if raw.is_empty() { return Err(StylusError::Validation(vec!["manifest empty".into()])); }
-    let (mut errors, mut out) = (Vec::new(), Vec::with_capacity(raw.len()));
-    for (i, r) in raw.into_iter().enumerate() {
+    let (mut errors, mut out, mut issues) = (Vec::new(), Vec::with_capacity(raw.len()), Vec::new());
+    let mut prev_t: Option<f64> = None;
+    for (i, (source_line, r)) in raw.into_iter().enumerate() {
         let t = NonNeg::try_new(r.t).or_else(|| { errors.push(format!("frame[{i}].t")); None });
         if r.path.as_os_str().is_empty() { errors.push(format!("frame[{i}].path")); continue; }
         let path = if r.path.is_relative() {
             match base_dir { Some(dir) => dir.join(r.path), None => r.path }
         } else { r.path };
-        if let Some(t) = t { out.push(TimedFrame { t, path }); }
+        if let Some(t) = t {
+            if let Some(pt) = prev_t && t.get() + EPS < pt {
+                issues.push(ManifestIssue {
+                    kind: ManifestIssueKind::OutOfOrder,
+                    frame_index: i,
+                    source_line,
+                    t: t.get(),
+                    message: format!("frame[{i}] t={} precedes previous t={pt}", t.get()),
+                });
+            }
+            prev_t = Some(t.get());
+            out.push((source_line, i, TimedFrame { t, path }));
+        }
     }
     if !errors.is_empty() { return Err(StylusError::Validation(errors)); }
-    out.sort_by(|a, b| a.t.get().total_cmp(&b.t.get()));
-    Ok(out)
+    out.sort_by(|a, b| a.2.t.get().total_cmp(&b.2.t.get()).then_with(|| a.1.cmp(&b.1)));
+    if let Some((line, idx, first)) = out.first() && first.t.get() > EPS {
+        issues.push(ManifestIssue {
+            kind: ManifestIssueKind::StartsAfterZero,
+            frame_index: *idx,
+            source_line: *line,
+            t: first.t.get(),
+            message: format!("first manifest frame starts at t={} > 0", first.t.get()),
+        });
+    }
+    for w in out.windows(2) {
+        if (w[1].2.t.get() - w[0].2.t.get()).abs() <= EPS {
+            issues.push(ManifestIssue {
+                kind: ManifestIssueKind::DuplicateTimestamp,
+                frame_index: w[1].1,
+                source_line: w[1].0,
+                t: w[1].2.t.get(),
+                message: format!("duplicate manifest timestamp t={} (later entry wins)", w[1].2.t.get()),
+            });
+        }
+    }
+    let frames = out.into_iter().map(|(_, _, f)| f).collect();
+    Ok((frames, issues))
 }
