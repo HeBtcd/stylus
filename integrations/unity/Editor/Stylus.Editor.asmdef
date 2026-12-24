@@ -1,0 +1,6 @@
+{
+  "name": "Stylus.Editor",
+  "rootNamespace": "Stylus",
+  "references": ["Unity.Recorder.Editor", "Unity.Recorder", "Unity.Recorder.Base"],
+  "includePlatforms": ["Editor"]
+}

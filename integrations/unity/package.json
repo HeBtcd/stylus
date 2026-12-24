@@ -1,0 +1,10 @@
+{
+  "name": "com.hebtcd.stylus",
+  "version": "0.1.0",
+  "displayName": "Stylus Game View Capture",
+  "description": "Pair pointer events with Unity Recorder frames in Play Mode.",
+  "unity": "2022.3",
+  "dependencies": {
+    "com.unity.recorder": "4.0.3"
+  }
+}
