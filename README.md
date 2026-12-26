@@ -1,63 +1,64 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/hero-light.svg">
-    <img alt="stylus" src="assets/hero-light.svg" width="880">
-  </picture>
-</p>
-
 # stylus
 
-Headless Rust CLI and library for pointer trajectory evaluation, camera framing, contact-sheet rendering, and video compositing (`MIT` license, Rust `>= 1.88`, edition 2024).
+[English](README.md) / [简体中文](README.zh-CN.md)
 
-## Architecture
+Turn a recording and timestamped pointer events into a contact sheet or a video with click markers and a following camera. A reviewer can inspect the few frames around a failed action. The preflight report also tells you when the action fell between samples or outside the crop.
 
-- `src/pointer.rs` and `src/camera.rs` are strictly decoupled with zero mutual imports; `derive_camera_keyframes` joins them only at the CLI edge.
-- Input validation normalizes raw events and camera tracks into strongly-typed IR (`Unit`, `UnitPoint`, `NonNeg`, `PosF64`, `Zoom`, `ValidDims`, `Viewport`).
-- Supports continuous `--video` input (exact rational CFR mapping and strict VFR PTS lookup), PNG frame sequences, frame manifests, or blank canvases.
-- Uses rational `FrameRate` and a shared `OutputSchedule` across `check`, `trace`, `frame`, and `render`.
-- Writes video, reports, and PNG frames atomically and rejects read/write path collisions before touching disk.
+## Make a contact sheet
 
-## CLI Commands
-
-| Command | Purpose |
-| --- | --- |
-| `stylus check` | Validate media source, timing, events, and camera framing (`--strict`, `--report`) |
-| `stylus trace` | Evaluate analytical pointer/camera trajectories over `--duration` and `--fps` |
-| `stylus frame` | Render a contact sheet at `--at-frame <i,j,...>` with `--cols` and `--tile-width` |
-| `stylus render` | Composite pointer overlay, camera zoom, and optional audio into `--out` |
-| `stylus verify` | Probe and verify rendered video output integrity |
-
-Common options include `--events`, `--camera`, `--coords`, `--width`, `--height`, `--auto-zoom`, `--zoom-scale`, and `--cursor-scale`. `--camera` and `--auto-zoom` are mutually exclusive.
-
-## Capture a Unity Game View
-
-Install [the local package](integrations/unity/package.json) with Unity Package Manager's **Add package from disk**. It targets Unity 2022.3 and Recorder 4.0.3. Keep a single Game View visible at an even resolution in Play Mode, with normal time scale and no other Recorder session. The package runs only in the Editor. Capture is silent and uses the current Game View size.
-
-Call `Stylus.GameViewCapture` from an Editor driver on the main thread across successive updates. Reference `Stylus.Editor` if the driver has an assembly definition.
-
-1. Call `Begin(absoluteTakeDirectory, 30)` with a new directory. Wait for `Ready` before driving the UI.
-2. Call `Mark("move", x, y)` on dispatched movement and `Mark("click", x, y)` on release. Coordinates are normalized from the top left. For a Unity screen point use `x = point.x / Screen.width` and `y = 1f - point.y / Screen.height`. The driver supplies these marks, including any `refused` or `double_click` events.
-3. Wait for the UI result and at least one more captured frame (`FrameCount`), then call `End()` on a subsequent update. Check each boolean return. On failure or interruption call `Abort()` for the take you started. Pausing, leaving Play Mode or a ten-second frame stall cancels the take.
-
-Recorder can briefly pause simulation at startup and limit capture speed. The adapter uses two internal Recorder callbacks to latch pending marks in LateUpdate and log each frame's timestamp before encoding. After an upgrade, repeat a capture and verify the output. A mark identifies the first sampled frame after dispatch. UI responses can arrive later.
-
-From the repository root, for a take in `take/` with at least one mark, run the following with Python 3.9+, FFmpeg and Stylus on PATH.
+Build the Rust CLI and library with Rust 1.88 or later. Run the examples from the repository root. The blank canvas example works without a recording or FFmpeg.
 
 ```sh
-python integrations/unity/Tools~/align.py take
-stylus render --video take/video.mp4 --events take/events.jsonl --fps 30 --mute --strict --out demo.mp4
+cargo build --locked --release
+```
+
+Save these two lines as `events.jsonl`. Time is in seconds. By default, `(0, 0)` is the top left and `(1, 1)` the bottom right.
+
+```jsonl
+{"t":0.0,"x":0.2,"y":0.5,"kind":"move"}
+{"t":0.5,"x":0.6,"y":0.5,"kind":"click"}
+```
+
+```sh
+cargo run --release --locked -- check --blank 640x480 --duration 1 --fps 30 --events events.jsonl --strict --report report.json
+cargo run --release --locked -- frame --blank 640x480 --duration 1 --fps 30 --events events.jsonl --at-frame 12,15,18 --cols 3 --out review.png
+```
+
+Open `review.png`. At 30 fps the middle tile is frame 15, the click at 0.5 s. Check `report.json` for the event audit. With `--strict`, a missed or fully clipped click fails the check. A visible click proves only where the driver acted. Check the application response separately.
+
+## Review a recording
+
+Put `target/release`, `ffmpeg` and `ffprobe` on `PATH`. Use events from the same take as the video.
+
+```sh
+stylus render --video take/video.mp4 --events take/events.jsonl --fps 30 --auto-zoom --mute --strict --out demo.mp4
 stylus verify demo.mp4
 ```
 
-The aligner checks frame continuity, decoded timestamps and complete mark coverage before writing a new event file. It rejects timing differences above the larger of one video time-base unit and 1 ms. Run `python -B integrations/unity/Tools~/test_align.py` to test the checks.
+- [The CLI](src/main.rs) accepts one source at a time. Choose `--video`, `--frames` for a PNG sequence, `--frame-manifest` for timed images, or `--blank`. Omit `--mute` to keep supported source audio.
+- Use `stylus trace --events events.jsonl --duration 1 --fps 30 --auto-zoom` to inspect [pointer positions](src/pointer.rs) and [camera framing](src/camera.rs) without encoding. Choose either `--camera` for a supplied track or `--auto-zoom`. `--cursor-scale` adjusts the pointer independently.
+- [Preflight](src/check.rs), the contact sheet and the renderer share an [output timeline](src/model.rs). [Video sampling](src/video.rs) uses the frame rate for constant-rate inputs and presentation timestamps for variable-rate inputs.
 
-## Build & Test
+## Capture a Unity Game View
 
-Requires Rust `>= 1.88` and `ffmpeg` / `ffprobe` on `PATH` for video commands and video E2E tests.
+Use **Add package from disk** in Unity Package Manager to select the [package manifest](integrations/unity/package.json). The Editor adapter targets Unity 2022.3 and Recorder 4.0.3. Keep a single Game View visible in Play Mode, with even pixel dimensions, normal time scale and no other Recorder session. Capture is silent.
+
+Call [Stylus.GameViewCapture](integrations/unity/Editor/GameViewCapture.cs) on the Editor main thread across successive updates. Reference `Stylus.Editor` if your driver uses an assembly definition.
+
+1. Call `Begin(absoluteTakeDirectory, 30)` with a new directory. Wait for `Ready` before interacting.
+2. The driver supplies `Mark("move", x, y)` for movement and `Mark("click", x, y)` on release. It can also mark `refused` and `double_click`. Convert a Unity screen point with `x = point.x / Screen.width` and `y = 1f - point.y / Screen.height`.
+3. Wait for the UI response and another captured frame (`FrameCount`). Call `End()` on a later update. Check the Boolean returns and use `Abort()` on failure. Pausing, leaving Play Mode or a ten-second frame stall cancels capture.
+
+For a take with at least one mark, run `python integrations/unity/Tools~/align.py take` with Python 3.9+ and FFmpeg before the render command above. The [aligner](integrations/unity/Tools~/align.py) checks frame continuity, mark coverage and decoded timestamps before writing `events.jsonl`. The tolerance is the larger of 1 ms and one video time-base unit. A mark attaches to the first sampled frame following the action. Repeat the capture check after upgrading Recorder because the adapter uses internal callbacks.
+
+## Tests
+
+Video [end-to-end tests](tests/e2e.rs) need FFmpeg and ffprobe. Run the Python alignment tests independently.
 
 ```sh
+python -B integrations/unity/Tools~/test_align.py
 cargo test --locked
 cargo clippy --all-targets -- -D warnings
-cargo build --release --locked
 ```
+
+[MIT](LICENSE)
