@@ -11,9 +11,9 @@
 无头 Rust 指针轨迹合成器：`smoother_step` 光标、自动缩放镜头与 `tiny-skia`/FFmpeg CLI 及库。
 
 * `check --strict`：按统一时间轴预检（[`model.rs`](src/model.rs)、[`check.rs`](src/check.rs)），报告未采样或裁切区外点击
-* `frame --at-frame`：输出关键帧拼图；`render --auto-zoom`：经 `tiny-skia` 合成带 `smoother_step` 光标与点击波纹的 CFR/VFR MP4（[`pointer.rs`](src/pointer.rs)、[`camera.rs`](src/camera.rs)、[`video.rs`](src/video.rs)）
+* `frame --at-frame`：输出关键帧拼图；`render --auto-zoom`：经 `tiny-skia` 合成带 `smoother_step` 光标（支持 `--cursors` 自定义精灵与粘性 `cursor`/`visible` 状态）与点击波纹的 CFR/VFR MP4（[`pointer.rs`](src/pointer.rs)、[`camera.rs`](src/camera.rs)、[`video.rs`](src/video.rs)）
 * 输入：`--video`、`--frames`、`--frame-manifest`、`--blank`；`trace` 输出取景轨迹，`verify` 校验成片
-* Unity 2022.3 包：[`integrations/unity/package.json`](integrations/unity/package.json)（[`GameViewCapture.cs`](integrations/unity/Editor/GameViewCapture.cs)），[`align.py`](integrations/unity/Tools~/align.py) 对齐时间戳
+* Unity 2022.3 包：[`integrations/unity/package.json`](integrations/unity/package.json)（[`GameViewCapture.cs`](integrations/unity/Editor/GameViewCapture.cs)，支持可选 `cursor`/`visible` 标记），[`align.py`](integrations/unity/Tools~/align.py) 对齐时间戳
 
 ## 快速开始
 

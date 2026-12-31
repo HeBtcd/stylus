@@ -11,9 +11,9 @@
 Headless Rust pointer-log compositor, `smoother_step` trajectory renderer, auto-zoom camera, and `tiny-skia`/FFmpeg CLI and library.
 
 * `check --strict`: timeline pre-check ([`model.rs`](src/model.rs), [`check.rs`](src/check.rs)) reporting unsampled or out-of-crop clicks
-* `frame --at-frame`: contact-sheet PNG output; `render --auto-zoom`: CFR/VFR MP4 with `smoother_step` cursor, click rings, and `tiny-skia` compositing ([`pointer.rs`](src/pointer.rs), [`camera.rs`](src/camera.rs), [`video.rs`](src/video.rs))
+* `frame --at-frame`: contact-sheet PNG output; `render --auto-zoom`: CFR/VFR MP4 with `smoother_step` cursor, optional `--cursors` sprites and sticky `cursor`/`visible` states, click rings, and `tiny-skia` compositing ([`pointer.rs`](src/pointer.rs), [`camera.rs`](src/camera.rs), [`video.rs`](src/video.rs))
 * Inputs: `--video`, `--frames`, `--frame-manifest`, `--blank`; `trace` framing dump; `verify` output probe
-* Unity 2022.3 package: [`integrations/unity/package.json`](integrations/unity/package.json) ([`GameViewCapture.cs`](integrations/unity/Editor/GameViewCapture.cs)), timestamp alignment in [`align.py`](integrations/unity/Tools~/align.py)
+* Unity 2022.3 package: [`integrations/unity/package.json`](integrations/unity/package.json) ([`GameViewCapture.cs`](integrations/unity/Editor/GameViewCapture.cs) with optional `cursor`/`visible` marks), timestamp alignment in [`align.py`](integrations/unity/Tools~/align.py)
 
 ## Getting Started
 
