@@ -1,5 +1,6 @@
-use crate::model::{PointerKind, PosF64, ValidDims, Viewport};
+use crate::model::{CursorSpec, PointerKind, PosF64, StylusError, ValidDims, Viewport};
 use crate::pointer::PointerFrame;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 use tiny_skia::{Color, Pixmap};
 
@@ -151,13 +152,45 @@ enum DrawOp {
     Ring { cx: f32, cy: f32, r: f32, w: f32, rgb: [u8; 3], alpha: f32 },
     Disc { cx: f32, cy: f32, r: f32, rgb: [u8; 3], alpha: f32 },
     Segment { x0: f32, y0: f32, x1: f32, y1: f32, w: f32, dashed: bool, rgb: [u8; 3], alpha: f32 },
-    Cursor { x: f32, y: f32, scale: f32 },
 }
 
-struct Sprite { w: usize, h: usize, tip: f32, data: Vec<u8> }
+#[derive(Debug, Clone)]
+pub struct CursorSprite {
+    pub w: usize,
+    pub h: usize,
+    pub hotspot_x: f32,
+    pub hotspot_y: f32,
+    data: Vec<u8>,
+}
 
-fn arrow_sprite() -> &'static Sprite {
-    static SPRITE: OnceLock<Sprite> = OnceLock::new();
+#[derive(Debug, Clone, Default)]
+pub struct CursorSprites(HashMap<String, CursorSprite>);
+
+impl CursorSprites {
+    pub fn load(registry: &BTreeMap<String, CursorSpec>) -> Result<Self, StylusError> {
+        let mut map = HashMap::with_capacity(registry.len());
+        for (id, spec) in registry {
+            let pm = Pixmap::load_png(&spec.path).map_err(|e| StylusError::Png(format!("cursor `{id}` {}: {e}", spec.path.display())))?;
+            let dims = ValidDims::try_new(pm.width(), pm.height())?;
+            let (w, h) = (dims.w as usize, dims.h as usize);
+            let hotspot_x = (spec.hotspot.x.get() * w as f64) as f32;
+            let hotspot_y = (spec.hotspot.y.get() * h as f64) as f32;
+            map.insert(id.clone(), CursorSprite { w, h, hotspot_x, hotspot_y, data: pm.take() });
+        }
+        Ok(Self(map))
+    }
+
+    pub fn get(&self, name: &str) -> Option<&CursorSprite> {
+        self.0.get(name)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+fn arrow_sprite() -> &'static CursorSprite {
+    static SPRITE: OnceLock<CursorSprite> = OnceLock::new();
     SPRITE.get_or_init(|| {
         let mut data = vec![0u8; SPRITE_W * SPRITE_H * 4];
         for py in 0..SPRITE_H {
@@ -185,7 +218,7 @@ fn arrow_sprite() -> &'static Sprite {
                 }
             }
         }
-        Sprite { w: SPRITE_W, h: SPRITE_H, tip: SPRITE_TIP, data }
+        CursorSprite { w: SPRITE_W, h: SPRITE_H, hotspot_x: SPRITE_TIP, hotspot_y: SPRITE_TIP, data }
     })
 }
 
@@ -248,42 +281,49 @@ fn apply_op(op: &DrawOp, out: &mut [u8], dst_w: usize, dst_h: usize) {
                 }
             }
         }
-        DrawOp::Cursor { x, y, scale } => {
-            let sp = arrow_sprite();
-            let inv_s = 1.0 / scale.max(MIN_CURSOR_SCALE);
-            let (bx0, bx1, by0, by1) = bounds(x - sp.tip * scale - 1.0, x + (sp.w as f32 - sp.tip) * scale + 1.0, y - sp.tip * scale - 1.0, y + (sp.h as f32 - sp.tip) * scale + 1.0, dst_w, dst_h);
-            for py in by0..by1 {
-                let sy = (py as f32 + 0.5 - y) * inv_s + sp.tip - 0.5;
-                if sy < 0.0 || sy >= (sp.h - 1) as f32 { continue; }
-                let (y0i, fy) = (sy.floor() as usize, sy - sy.floor());
-                for px in bx0..bx1 {
-                    let sx = (px as f32 + 0.5 - x) * inv_s + sp.tip - 0.5;
-                    if sx < 0.0 || sx >= (sp.w - 1) as f32 { continue; }
-                    let (x0i, fx) = (sx.floor() as usize, sx - sx.floor());
-                    let bilerp = |c: usize| -> f32 {
-                        let i00 = (y0i * sp.w + x0i) * 4 + c;
-                        let i10 = i00 + 4;
-                        let i01 = i00 + sp.w * 4;
-                        let i11 = i01 + 4;
-                        (sp.data[i00] as f32 * (1.0 - fx) + sp.data[i10] as f32 * fx) * (1.0 - fy)
-                            + (sp.data[i01] as f32 * (1.0 - fx) + sp.data[i11] as f32 * fx) * fy
-                    };
-                    let sa = bilerp(3) / 255.0;
-                    if sa > MIN_COV {
-                        let o = (py * dst_w + px) * 4;
-                        let inv_a = 1.0 - sa;
-                        out[o] = (out[o] as f32 * inv_a + bilerp(0) + 0.5).clamp(0.0, 255.0) as u8;
-                        out[o + 1] = (out[o + 1] as f32 * inv_a + bilerp(1) + 0.5).clamp(0.0, 255.0) as u8;
-                        out[o + 2] = (out[o + 2] as f32 * inv_a + bilerp(2) + 0.5).clamp(0.0, 255.0) as u8;
-                        out[o + 3] = 255;
-                    }
-                }
+    }
+}
+
+fn apply_cursor(sp: &CursorSprite, x: f32, y: f32, scale: f32, out: &mut [u8], dst_w: usize, dst_h: usize) {
+    let inv_s = 1.0 / scale.max(MIN_CURSOR_SCALE);
+    let (bx0, bx1, by0, by1) = bounds(
+        x - sp.hotspot_x * scale - 1.0,
+        x + (sp.w as f32 - sp.hotspot_x) * scale + 1.0,
+        y - sp.hotspot_y * scale - 1.0,
+        y + (sp.h as f32 - sp.hotspot_y) * scale + 1.0,
+        dst_w,
+        dst_h,
+    );
+    for py in by0..by1 {
+        let sy = (py as f32 + 0.5 - y) * inv_s + sp.hotspot_y - 0.5;
+        if sy < 0.0 || sy >= (sp.h - 1) as f32 { continue; }
+        let (y0i, fy) = (sy.floor() as usize, sy - sy.floor());
+        for px in bx0..bx1 {
+            let sx = (px as f32 + 0.5 - x) * inv_s + sp.hotspot_x - 0.5;
+            if sx < 0.0 || sx >= (sp.w - 1) as f32 { continue; }
+            let (x0i, fx) = (sx.floor() as usize, sx - sx.floor());
+            let bilerp = |c: usize| -> f32 {
+                let i00 = (y0i * sp.w + x0i) * 4 + c;
+                let i10 = i00 + 4;
+                let i01 = i00 + sp.w * 4;
+                let i11 = i01 + 4;
+                (sp.data[i00] as f32 * (1.0 - fx) + sp.data[i10] as f32 * fx) * (1.0 - fy)
+                    + (sp.data[i01] as f32 * (1.0 - fx) + sp.data[i11] as f32 * fx) * fy
+            };
+            let sa = bilerp(3) / 255.0;
+            if sa > MIN_COV {
+                let o = (py * dst_w + px) * 4;
+                let inv_a = 1.0 - sa;
+                out[o] = (out[o] as f32 * inv_a + bilerp(0) + 0.5).clamp(0.0, 255.0) as u8;
+                out[o + 1] = (out[o + 1] as f32 * inv_a + bilerp(1) + 0.5).clamp(0.0, 255.0) as u8;
+                out[o + 2] = (out[o + 2] as f32 * inv_a + bilerp(2) + 0.5).clamp(0.0, 255.0) as u8;
+                out[o + 3] = 255;
             }
         }
     }
 }
 
-pub fn overlay_pointer_into(out: &mut [u8], dst_dims: ValidDims, viewport: Viewport, pf: &PointerFrame, cursor_scale: PosF64) {
+pub fn overlay_pointer_into(out: &mut [u8], dst_dims: ValidDims, viewport: Viewport, pf: &PointerFrame, cursor_scale: PosF64, cursors: &CursorSprites) {
     let (dw, dh) = (dst_dims.w as usize, dst_dims.h as usize);
     let to_px = |nx: f64, ny: f64| (
         ((nx - viewport.x.get()) / viewport.w.get()) * dst_dims.w as f64,
@@ -329,25 +369,29 @@ pub fn overlay_pointer_into(out: &mut [u8], dst_dims: ValidDims, viewport: Viewp
             }
         }
     }
-    emit(DrawOp::Cursor { x: vx, y: vy, scale: bs });
+    if pf.visible {
+        let sp = pf.cursor.as_deref().and_then(|id| cursors.get(id)).unwrap_or_else(|| arrow_sprite());
+        apply_cursor(sp, vx, vy, bs, out, dw, dh);
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn composite_frame_into(
     frame_rgba: &[u8], src_dims: ValidDims, dst_dims: ValidDims,
-    pointer: Option<&PointerFrame>, viewport: Viewport, cursor_scale: PosF64, out: &mut Vec<u8>,
+    pointer: Option<&PointerFrame>, viewport: Viewport, cursor_scale: PosF64, cursors: &CursorSprites, out: &mut Vec<u8>,
 ) {
     crop_and_scale_into(frame_rgba, src_dims, viewport, dst_dims, out);
     if let Some(pf) = pointer {
-        overlay_pointer_into(out, dst_dims, viewport, pf, cursor_scale);
+        overlay_pointer_into(out, dst_dims, viewport, pf, cursor_scale, cursors);
     }
 }
 
 pub fn composite_frame(
     frame_rgba: &[u8], src_dims: ValidDims, dst_dims: ValidDims,
-    pointer: Option<&PointerFrame>, viewport: Viewport, cursor_scale: PosF64,
+    pointer: Option<&PointerFrame>, viewport: Viewport, cursor_scale: PosF64, cursors: &CursorSprites,
 ) -> Pixmap {
     let mut out = Vec::new();
-    composite_frame_into(frame_rgba, src_dims, dst_dims, pointer, viewport, cursor_scale, &mut out);
+    composite_frame_into(frame_rgba, src_dims, dst_dims, pointer, viewport, cursor_scale, cursors, &mut out);
     Pixmap::from_vec(out, tiny_skia::IntSize::from_wh(dst_dims.w, dst_dims.h).unwrap()).unwrap()
 }
 

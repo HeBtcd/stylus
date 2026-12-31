@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use stylus::{
-    CameraKeyframe, CameraParams, CameraTrack, FrameRate, MAX_FPS, MAX_FRAMES, MemorySink,
-    NonNeg, OutputSchedule, PointerEvent, PointerKind, PointerParams, PointerTrack, PosF64,
-    StylusError, Unit, UnitPoint, ValidDims, VideoSource, Zoom, composite_frame_into,
-    crop_and_scale_rgba, parse_frame_manifest, place_viewport, render_to_sink,
-    rgba_to_yuv420p_into,
+    CameraKeyframe, CameraParams, CameraTrack, CursorSprites, FrameRate, MAX_FPS, MAX_FRAMES,
+    MemorySink, NonNeg, OutputSchedule, PointerEvent, PointerKind, PointerParams, PointerTrack,
+    PosF64, StylusError, Unit, UnitPoint, ValidDims, VideoSource, Zoom, composite_frame_into,
+    crop_and_scale_rgba, parse_cursor_registry, parse_frame_manifest, place_viewport,
+    render_to_sink, rgba_to_yuv420p_into,
 };
 use tiny_skia::Pixmap;
 
@@ -137,6 +137,8 @@ fn mk_ev(source_index: usize, t: f64, x: f64, y: f64, kind: PointerKind) -> Poin
         kind,
         target_box: None,
         drag_origin: None,
+        cursor: None,
+        visible: None,
     }
 }
 
@@ -230,14 +232,15 @@ fn counterexample_a_click_stays_at_origin_overlaps_and_cache_parity() {
     let pt = PointerTrack::build(&events, sched.requested_duration, false, PointerParams::default());
     let ct = CameraTrack::build(&[], sched.requested_duration, CameraParams::default());
     let mut sink = MemorySink::default();
-    let stats = render_to_sink(VideoSource::Blank { dims }, &mut sink, &sched, Some(&pt), &ct, PosF64::ONE).unwrap();
+    let cursors = CursorSprites::default();
+    let stats = render_to_sink(VideoSource::Blank { dims }, &mut sink, &sched, Some(&pt), &ct, PosF64::ONE, &cursors).unwrap();
     let mut rgba_direct = Vec::new();
     let mut yuv_direct = Vec::new();
     let blank = stylus::blank_canvas(dims);
     let last_t = sched.fps.frame_time(stats.frames - 1);
     let pf_last = pt.evaluate(last_t);
     let cf_last = ct.evaluate(last_t);
-    composite_frame_into(&blank, dims, dims, pf_last.as_ref(), cf_last.viewport(), PosF64::ONE, &mut rgba_direct);
+    composite_frame_into(&blank, dims, dims, pf_last.as_ref(), cf_last.viewport(), PosF64::ONE, &cursors, &mut rgba_direct);
     rgba_to_yuv420p_into(&rgba_direct, dims, &mut yuv_direct);
     assert_eq!(sink.last_frame, yuv_direct);
 }
@@ -821,13 +824,14 @@ fn memory_sink_reuse_and_quotas_without_ffmpeg() {
     let dur = NonNeg::try_new(1.0).unwrap();
     let sched = OutputSchedule::build(dur, fps, dims).unwrap();
     let cam = CameraTrack::build(&[], dur, CameraParams::default());
-    let stats = render_to_sink(VideoSource::Blank { dims }, MemorySink::default(), &sched, None, &cam, PosF64::ONE).unwrap();
+    let cursors = CursorSprites::default();
+    let stats = render_to_sink(VideoSource::Blank { dims }, MemorySink::default(), &sched, None, &cam, PosF64::ONE, &cursors).unwrap();
     assert_eq!(stats.frames, 30);
     assert_eq!(stats.unique_renders, 1);
 
     let evs = vec![mk_ev(0, 0.2, 0.5, 0.5, PointerKind::Click)];
     let pt = PointerTrack::build(&evs, dur, true, PointerParams::default());
-    let stats2 = render_to_sink(VideoSource::Blank { dims }, MemorySink::default(), &sched, Some(&pt), &cam, PosF64::ONE).unwrap();
+    let stats2 = render_to_sink(VideoSource::Blank { dims }, MemorySink::default(), &sched, Some(&pt), &cam, PosF64::ONE, &cursors).unwrap();
     assert_eq!(stats2.frames, 30);
     assert!(stats2.unique_renders < stats2.frames && stats2.unique_renders > 1);
 
@@ -863,7 +867,7 @@ fn property_tests_convex_hull_zero_overshoot_and_lipschitz_continuity() {
                 _ => PointerKind::Refused,
             };
             let pos = UnitPoint::try_new(x, y).unwrap();
-            events.push(PointerEvent { source_index: i, source_line: None, t, pos, kind, target_box: None, drag_origin: None });
+            events.push(PointerEvent { source_index: i, source_line: None, t, pos, kind, target_box: None, drag_origin: None, cursor: None, visible: None });
             let z = rng.range(1.0, 4.0);
             max_z = max_z.max(z);
             kfs.push(CameraKeyframe { source_index: i, source_line: None, t, focus: pos, zoom: Zoom::try_new(z).unwrap(), hold: NonNeg::try_new(rng.range(0.0, 2.0)).unwrap() });
@@ -948,4 +952,134 @@ fn property_tests_convex_hull_zero_overshoot_and_lipschitz_continuity() {
     assert!(yuv[..16].iter().all(|&y| y == (((66 * 100 + 129 * 150 + 25 * 200 + 128) >> 8) + 16) as u8));
     assert!(yuv[16..20].iter().all(|&u| u == (((-38 * 100 - 74 * 150 + 112 * 200 + 128) >> 8) + 128) as u8));
     assert!(yuv[20..24].iter().all(|&v| v == (((112 * 100 - 94 * 150 - 18 * 200 + 128) >> 8) + 128) as u8));
+}
+
+#[test]
+fn custom_cursor_sprites_switch_and_invalidate_cache() {
+    let dir = TestDir::new("cursor_switch");
+    let red_path = dir.file("red.png");
+    let green_path = dir.file("green.png");
+    write_solid_png(&red_path, 16, 16, 255, 0, 0);
+    write_solid_png(&green_path, 16, 16, 0, 255, 0);
+    let cursors_json = dir.write_file(
+        "cursors.json",
+        r#"{"red":{"path":"red.png","hotspot":[0.0,0.0]},"green":{"path":"green.png","hotspot":[1.0,1.0]}}"#,
+    );
+    let ev_path = dir.write_file(
+        "ev.jsonl",
+        "{\"t\":0.0,\"x\":0.5,\"y\":0.5,\"kind\":\"move\",\"cursor\":\"red\"}\n\
+         {\"t\":0.2,\"x\":0.5,\"y\":0.5,\"kind\":\"move\",\"cursor\":\"green\"}\n",
+    );
+    let f0_path = dir.file("f0.png");
+    let f2_path = dir.file("f2.png");
+    run_ok(&[
+        "frame", "--blank", "160x120", "--duration", "0.4", "--fps", "10",
+        "--events", ev_path.to_str().unwrap(), "--cursors", cursors_json.to_str().unwrap(),
+        "--at-frame", "0", "--out", f0_path.to_str().unwrap(),
+    ], None);
+    run_ok(&[
+        "frame", "--blank", "160x120", "--duration", "0.4", "--fps", "10",
+        "--events", ev_path.to_str().unwrap(), "--cursors", cursors_json.to_str().unwrap(),
+        "--at-frame", "2", "--out", f2_path.to_str().unwrap(),
+    ], None);
+    let f0 = Pixmap::load_png(&f0_path).unwrap();
+    let f2 = Pixmap::load_png(&f2_path).unwrap();
+    let p_br_0 = f0.pixel(83, 63).unwrap();
+    let p_tl_0 = f0.pixel(76, 56).unwrap();
+    assert!(p_br_0.red() > 240 && p_br_0.green() < 15 && p_br_0.blue() < 15);
+    assert!(p_tl_0.red() < 60 && p_tl_0.green() < 60);
+    let p_br_2 = f2.pixel(83, 63).unwrap();
+    let p_tl_2 = f2.pixel(76, 56).unwrap();
+    assert!(p_tl_2.green() > 240 && p_tl_2.red() < 15 && p_tl_2.blue() < 15);
+    assert!(p_br_2.red() < 60 && p_br_2.green() < 60);
+
+    let reg = parse_cursor_registry(&fs::read_to_string(&cursors_json).unwrap(), Some(&dir.path)).unwrap();
+    let sprites = CursorSprites::load(&reg).unwrap();
+    let dims = ValidDims::try_new(160, 120).unwrap();
+    let sched = OutputSchedule::build(NonNeg::try_new(0.4).unwrap(), FrameRate::try_new(10, 1).unwrap(), dims).unwrap();
+    let mut e0 = mk_ev(0, 0.0, 0.5, 0.5, PointerKind::Move);
+    e0.cursor = Some("red".into());
+    let mut e1 = mk_ev(1, 0.2, 0.5, 0.5, PointerKind::Move);
+    e1.cursor = Some("green".into());
+    let pt = PointerTrack::build(&[e0, e1], sched.requested_duration, false, PointerParams::default());
+    let ct = CameraTrack::build(&[], sched.requested_duration, CameraParams::default());
+    let stats = render_to_sink(VideoSource::Blank { dims }, MemorySink::default(), &sched, Some(&pt), &ct, PosF64::ONE, &sprites).unwrap();
+    assert_eq!(stats.frames, 4);
+    assert_eq!(stats.unique_renders, 2);
+}
+
+#[test]
+fn cursor_visibility_toggle_hides_and_restores_sprite() {
+    let dir = TestDir::new("cursor_vis");
+    write_solid_png(&dir.file("red.png"), 16, 16, 255, 0, 0);
+    let cursors_json = dir.write_file(
+        "cursors.json",
+        r#"{"red":{"path":"red.png","hotspot":[0.5,0.5]}}"#,
+    );
+    let ev_path = dir.write_file(
+        "ev.jsonl",
+        "{\"t\":0.0,\"x\":0.5,\"y\":0.5,\"kind\":\"move\",\"cursor\":\"red\",\"visible\":false}\n\
+         {\"t\":0.2,\"x\":0.5,\"y\":0.5,\"kind\":\"move\",\"visible\":true}\n",
+    );
+    let f0_path = dir.file("f0.png");
+    let f2_path = dir.file("f2.png");
+    let blank_path = dir.file("blank.png");
+    run_ok(&[
+        "frame", "--blank", "160x120", "--duration", "0.4", "--fps", "10",
+        "--at-frame", "0", "--out", blank_path.to_str().unwrap(),
+    ], None);
+    run_ok(&[
+        "frame", "--blank", "160x120", "--duration", "0.4", "--fps", "10",
+        "--events", ev_path.to_str().unwrap(), "--cursors", cursors_json.to_str().unwrap(),
+        "--at-frame", "0", "--out", f0_path.to_str().unwrap(),
+    ], None);
+    run_ok(&[
+        "frame", "--blank", "160x120", "--duration", "0.4", "--fps", "10",
+        "--events", ev_path.to_str().unwrap(), "--cursors", cursors_json.to_str().unwrap(),
+        "--at-frame", "2", "--out", f2_path.to_str().unwrap(),
+    ], None);
+    let blank = Pixmap::load_png(&blank_path).unwrap();
+    let f0 = Pixmap::load_png(&f0_path).unwrap();
+    let f2 = Pixmap::load_png(&f2_path).unwrap();
+    assert_eq!(f0.data(), blank.data());
+    let p_mid = f2.pixel(80, 60).unwrap();
+    assert!(p_mid.red() > 240 && p_mid.green() < 15 && p_mid.blue() < 15);
+
+    let rows = parse_jsonl(&run_ok(&[
+        "trace", "--events", ev_path.to_str().unwrap(), "--cursors", cursors_json.to_str().unwrap(),
+        "--duration", "0.4", "--fps", "10",
+    ], None));
+    assert_eq!(rows[0]["pointer"]["visible"], Value::Bool(false));
+    assert_eq!(rows[0]["pointer"]["cursor"], Value::String("red".into()));
+    assert!(rows[2]["pointer"].get("visible").is_none());
+    assert_eq!(rows[2]["pointer"]["cursor"], Value::String("red".into()));
+}
+
+#[test]
+fn cursor_validation_errors_and_same_timestamp_switch() {
+    let dir = TestDir::new("cursor_val");
+    write_solid_png(&dir.file("red.png"), 8, 8, 255, 0, 0);
+    write_solid_png(&dir.file("green.png"), 8, 8, 0, 255, 0);
+    let ev_unknown = dir.write_file("ev_u.jsonl", "{\"t\":0.0,\"x\":0.5,\"y\":0.5,\"kind\":\"move\",\"cursor\":\"hand\"}\n");
+    let out_no_reg = run_stylus(&["check", "--events", ev_unknown.to_str().unwrap()], None);
+    assert_eq!(out_no_reg.status.code(), Some(1));
+
+    let reg = dir.write_file("cursors.json", r#"{"red":{"path":"red.png","hotspot":[0.0,0.0]},"green":{"path":"green.png","hotspot":[0.5,0.5]}}"#);
+    let out_missing = run_stylus(&["check", "--events", ev_unknown.to_str().unwrap(), "--cursors", reg.to_str().unwrap()], None);
+    assert_eq!(out_missing.status.code(), Some(1));
+
+    let bad_reg = dir.write_file("bad.json", r#"{"red":{"path":"red.png","hotspot":[1.5,0.0]}}"#);
+    let out_bad_hot = run_stylus(&["check", "--cursors", bad_reg.to_str().unwrap()], None);
+    assert_eq!(out_bad_hot.status.code(), Some(1));
+
+    let ev_same_t = dir.write_file(
+        "ev_same.jsonl",
+        "{\"t\":0.5,\"x\":0.5,\"y\":0.5,\"kind\":\"move\",\"cursor\":\"red\"}\n\
+         {\"t\":0.5,\"x\":0.5,\"y\":0.5,\"kind\":\"move\",\"cursor\":\"green\"}\n",
+    );
+    let report: Value = serde_json::from_str(&run_ok(&[
+        "check", "--blank", "160x120", "--duration", "1.0", "--fps", "10",
+        "--events", ev_same_t.to_str().unwrap(), "--cursors", reg.to_str().unwrap(),
+    ], None)).unwrap();
+    assert!(!report["diagnostics"].as_array().unwrap().iter().any(|d| d["code"] == "duplicate_event_at_same_time"));
 }

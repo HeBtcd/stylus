@@ -1,6 +1,7 @@
 use clap::ValueEnum;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -458,6 +459,12 @@ impl PointerKind {
 pub struct TargetBox { pub x: f64, pub y: f64, pub w: PosF64, pub h: PosF64 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct CursorSpec {
+    pub path: PathBuf,
+    pub hotspot: UnitPoint,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct PointerEvent {
     pub source_index: usize,
     pub source_line: Option<usize>,
@@ -466,6 +473,8 @@ pub struct PointerEvent {
     pub kind: PointerKind,
     pub target_box: Option<TargetBox>,
     pub drag_origin: Option<UnitPoint>,
+    pub cursor: Option<String>,
+    pub visible: Option<bool>,
 }
 
 impl PointerEvent {
@@ -523,6 +532,14 @@ struct RawTargetBox { x: f64, y: f64, w: f64, h: f64 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawCursorSpec {
+    path: PathBuf,
+    #[serde(default)]
+    hotspot: Option<[f64; 2]>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawPointerEvent {
     t: f64,
     x: f64,
@@ -530,6 +547,8 @@ struct RawPointerEvent {
     kind: PointerKind,
     #[serde(default)] target_box: Option<RawTargetBox>,
     #[serde(default)] drag_origin: Option<[f64; 2]>,
+    #[serde(default)] cursor: Option<String>,
+    #[serde(default)] visible: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -608,13 +627,63 @@ pub fn parse_pointer_events(text: &str, coords: CoordSpace, dims: Option<ValidDi
             }
             None => None,
         };
+        let cursor = match r.cursor {
+            Some(c) if c.trim().is_empty() => { errors.push(format!("event[{i}].cursor")); None }
+            other => other,
+        };
         if let (Some(t), Some(pos)) = (t, pos) {
-            out.push(PointerEvent { source_index: i, source_line, t, pos, kind: r.kind, target_box, drag_origin });
+            out.push(PointerEvent { source_index: i, source_line, t, pos, kind: r.kind, target_box, drag_origin, cursor, visible: r.visible });
         }
     }
     if !errors.is_empty() { return Err(StylusError::Validation(errors)); }
     out.sort_by(|a, b| a.t.get().total_cmp(&b.t.get()).then_with(|| a.source_index.cmp(&b.source_index)));
     Ok(out)
+}
+
+pub fn parse_cursor_registry(text: &str, base_dir: Option<&Path>) -> Result<BTreeMap<String, CursorSpec>, StylusError> {
+    let raw: BTreeMap<String, RawCursorSpec> = serde_json::from_str(text)
+        .map_err(|e| StylusError::Parse(format!("cursors {e}")))?;
+    let mut errors = Vec::new();
+    let mut out = BTreeMap::new();
+    for (id, r) in raw {
+        if id.trim().is_empty() {
+            errors.push("cursors: empty cursor id".into());
+            continue;
+        }
+        if r.path.as_os_str().is_empty() {
+            errors.push(format!("cursors[{id}].path"));
+            continue;
+        }
+        let hotspot = match r.hotspot {
+            Some([hx, hy]) => match UnitPoint::try_new(hx, hy) {
+                Some(p) => p,
+                None => {
+                    errors.push(format!("cursors[{id}].hotspot: ({hx}, {hy}) outside [0, 1]"));
+                    continue;
+                }
+            },
+            None => UnitPoint { x: Unit::ZERO, y: Unit::ZERO },
+        };
+        let path = if r.path.is_relative() {
+            match base_dir { Some(dir) => dir.join(r.path), None => r.path }
+        } else {
+            r.path
+        };
+        out.insert(id, CursorSpec { path, hotspot });
+    }
+    if !errors.is_empty() { return Err(StylusError::Validation(errors)); }
+    Ok(out)
+}
+
+pub fn validate_event_cursors(events: &[PointerEvent], cursors: &BTreeMap<String, CursorSpec>) -> Result<(), StylusError> {
+    let mut errors = Vec::new();
+    for ev in events {
+        if let Some(id) = &ev.cursor && !cursors.contains_key(id) {
+            errors.push(format!("event[{}].cursor: unknown cursor `{id}`", ev.source_index));
+        }
+    }
+    if !errors.is_empty() { return Err(StylusError::Validation(errors)); }
+    Ok(())
 }
 
 pub fn parse_camera_keyframes(text: &str, coords: CoordSpace, dims: Option<ValidDims>, default_hold: NonNeg) -> Result<Vec<CameraKeyframe>, StylusError> {

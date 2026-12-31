@@ -2,7 +2,7 @@ use crate::camera::CameraTrack;
 use crate::media::{AudioMuxSpec, VideoDecoder, VideoMetadata, audio_bitrate_arg, finish_stderr, paths_refer_to_same_file, spawn_stderr_drain};
 use crate::model::{FrameRate, NonNeg, OutputSchedule, PosF64, ResolvedPolicy, StylusError, TimedFrame, ValidDims};
 use crate::pointer::{PointerTrack, PointerVisualKey};
-use crate::render::{blank_canvas, composite_frame_into, rgba_to_yuv420p_into};
+use crate::render::{CursorSprites, blank_canvas, composite_frame_into, rgba_to_yuv420p_into};
 use serde::{Deserialize, Serialize};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -252,6 +252,7 @@ struct FrameKey {
 pub fn render_to_sink<S: FrameSink>(
     source: VideoSource<'_>, mut sink: S, schedule: &OutputSchedule,
     pointer_track: Option<&PointerTrack>, camera_track: &CameraTrack, cursor_scale: PosF64,
+    cursors: &CursorSprites,
 ) -> Result<RenderStats, StylusError> {
     let total = schedule.frame_count;
     let src_dims = schedule.src_dims;
@@ -289,7 +290,7 @@ pub fn render_to_sink<S: FrameSink>(
                     if let Some(old) = last_yuv.take() && let Ok(vec) = Arc::try_unwrap(old) { pool.push(vec); }
                     while let Ok(vec) = ret_rx.try_recv() { pool.push(vec); }
                     let mut yuv = pool.pop().unwrap_or_else(|| vec![0u8; yuv_bytes]);
-                    composite_frame_into(src_rgba, sd, dst, pf.as_ref(), vp, cursor_scale, &mut rgba_scratch);
+                    composite_frame_into(src_rgba, sd, dst, pf.as_ref(), vp, cursor_scale, cursors, &mut rgba_scratch);
                     rgba_to_yuv420p_into(&rgba_scratch, dst, &mut yuv);
                     let arc = Arc::new(yuv);
                     last_yuv = Some(Arc::clone(&arc));
@@ -360,7 +361,7 @@ pub fn render_to_sink<S: FrameSink>(
 pub fn render_video_stream(
     source: VideoSource<'_>, out_path: &Path, schedule: &OutputSchedule,
     pointer_track: Option<&PointerTrack>, camera_track: &CameraTrack, cursor_scale: PosF64,
-    audio: Option<&AudioMuxSpec>,
+    cursors: &CursorSprites, audio: Option<&AudioMuxSpec>,
 ) -> Result<RenderSummary, StylusError> {
     if let VideoSource::Video { path, .. } = source && paths_refer_to_same_file(path, out_path) {
         return Err(StylusError::Cli("output path must differ from input video path".into()));
@@ -371,7 +372,7 @@ pub fn render_video_stream(
         _ => None,
     };
     let sink = FfmpegSink::spawn(out_path, schedule, audio)?;
-    let stats = render_to_sink(source, sink, schedule, pointer_track, camera_track, cursor_scale)?;
+    let stats = render_to_sink(source, sink, schedule, pointer_track, camera_track, cursor_scale, cursors)?;
     Ok(RenderSummary {
         stats,
         out: out_path.to_path_buf(),

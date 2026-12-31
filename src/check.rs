@@ -160,7 +160,8 @@ pub fn analyze_timeline(
         diagnostics.push(Diagnostic::global(DiagnosticCode::VideoMetadataWarning, None, None, None, Some(msg.clone())));
     }
 
-    let mut dup_seen: HashMap<(u64, u64, u64, PointerKind), usize> = HashMap::new();
+    type EventDupKey<'a> = (u64, u64, u64, PointerKind, Option<&'a str>, Option<bool>);
+    let mut dup_seen: HashMap<EventDupKey<'_>, usize> = HashMap::new();
     let mut ordered_events: Vec<&PointerEvent> = events.iter().collect();
     ordered_events.sort_by(|a, b| a.t.get().total_cmp(&b.t.get()).then_with(|| a.source_index.cmp(&b.source_index)));
 
@@ -168,7 +169,7 @@ pub fn analyze_timeline(
     let mut move_by_frame: HashMap<usize, Vec<usize>> = HashMap::new();
 
     for ev in &ordered_events {
-        let key = (ev.t.get().to_bits(), ev.pos.x.bits(), ev.pos.y.bits(), ev.kind);
+        let key = (ev.t.get().to_bits(), ev.pos.x.bits(), ev.pos.y.bits(), ev.kind, ev.cursor.as_deref(), ev.visible);
         if let Some(&first_idx) = dup_seen.get(&key) {
             warning_events.insert(ev.source_index);
             diagnostics.push(Diagnostic::for_event(

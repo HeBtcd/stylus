@@ -13,6 +13,9 @@ pub struct ActiveImpact {
     pub progress: f64,
 }
 
+fn default_visible() -> bool { true }
+fn is_true(v: &bool) -> bool { *v }
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PointerFrame {
     pub t: f64,
@@ -22,6 +25,10 @@ pub struct PointerFrame {
     pub dragging: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drag_origin: Option<(f64, f64)>,
+    #[serde(default = "default_visible", skip_serializing_if = "is_true")]
+    pub visible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_impacts: Vec<ActiveImpact>,
 }
@@ -40,6 +47,8 @@ pub struct PointerVisualKey {
     y: u64,
     dragging: bool,
     drag_origin: Option<(u64, u64)>,
+    visible: bool,
+    cursor: Option<String>,
     impacts: Vec<ImpactVisualKey>,
 }
 
@@ -56,6 +65,8 @@ impl PointerFrame {
             y: self.y.to_bits(),
             dragging: self.dragging,
             drag_origin: self.drag_origin.map(|(ox, oy)| (ox.to_bits(), oy.to_bits())),
+            visible: self.visible,
+            cursor: self.cursor.clone(),
             impacts,
         }
     }
@@ -69,11 +80,14 @@ struct Segment {
     p1: UnitPoint,
     smooth: bool,
     drag_origin: Option<UnitPoint>,
+    cursor_idx: Option<usize>,
+    visible: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct PointerTrack {
     segments: Vec<Segment>,
+    cursor_names: Vec<String>,
     impacts: Vec<PointerEvent>,
     duration: NonNeg,
     first_event_t: Option<f64>,
@@ -89,28 +103,52 @@ impl PointerTrack {
         impacts.sort_by(|a, b| a.t.get().total_cmp(&b.t.get()).then_with(|| a.source_index.cmp(&b.source_index)));
 
         if events.is_empty() {
-            return Self { segments: Vec::new(), impacts, duration, first_event_t: None, hide_before_first, ripple_sec: params.ripple_sec };
+            return Self { segments: Vec::new(), cursor_names: Vec::new(), impacts, duration, first_event_t: None, hide_before_first, ripple_sec: params.ripple_sec };
         }
 
         let mut sorted: Vec<&PointerEvent> = events.iter().collect();
         sorted.sort_by(|a, b| a.t.get().total_cmp(&b.t.get()).then_with(|| a.source_index.cmp(&b.source_index)));
         let first_t = sorted[0].t.get();
 
+        let mut cursor_names: Vec<String> = Vec::new();
+        let mut intern = |name: &str| -> usize {
+            if let Some(idx) = cursor_names.iter().position(|n| n == name) {
+                idx
+            } else {
+                let idx = cursor_names.len();
+                cursor_names.push(name.to_string());
+                idx
+            }
+        };
+        let mut cur_cursor: Option<usize> = None;
+        let mut cur_visible = true;
+        let mut resolved_state: Vec<(Option<usize>, bool)> = Vec::with_capacity(sorted.len());
+        for ev in &sorted {
+            if let Some(name) = &ev.cursor {
+                cur_cursor = Some(intern(name));
+            }
+            if let Some(vis) = ev.visible {
+                cur_visible = vis;
+            }
+            resolved_state.push((cur_cursor, cur_visible));
+        }
+
         let mut segments = Vec::with_capacity(sorted.len() * 3 + 2);
-        let push = |segs: &mut Vec<Segment>, t0: f64, t1: f64, p0: UnitPoint, p1: UnitPoint, smooth: bool, drag_origin: Option<UnitPoint>| {
-            segs.push(Segment { t0, t1, p0, p1, smooth, drag_origin });
+        let push = |segs: &mut Vec<Segment>, t0: f64, t1: f64, p0: UnitPoint, p1: UnitPoint, smooth: bool, drag_origin: Option<UnitPoint>, state: (Option<usize>, bool)| {
+            segs.push(Segment { t0, t1, p0, p1, smooth, drag_origin, cursor_idx: state.0, visible: state.1 });
         };
 
         if !hide_before_first && first_t > 0.0 {
-            push(&mut segments, 0.0, first_t, sorted[0].pos, sorted[0].pos, false, sorted[0].drag_origin);
+            push(&mut segments, 0.0, first_t, sorted[0].pos, sorted[0].pos, false, sorted[0].drag_origin, resolved_state[0]);
         }
-        for w in sorted.windows(2) {
+        for (i, w) in sorted.windows(2).enumerate() {
             let (prev, next) = (w[0], w[1]);
+            let state = resolved_state[i];
             let (t_prev, t_next) = (prev.t.get(), next.t.get());
             let gap = t_next - t_prev;
             if gap <= 0.0 { continue; }
             if !synthesize {
-                push(&mut segments, t_prev, t_next, prev.pos, prev.pos, false, prev.drag_origin);
+                push(&mut segments, t_prev, t_next, prev.pos, prev.pos, false, prev.drag_origin, state);
                 continue;
             }
             let dist = prev.pos.dist(next.pos);
@@ -128,21 +166,22 @@ impl PointerTrack {
             let start_t = (arrive_t - move_dur).max(t_prev);
 
             if start_t > t_prev + EPS {
-                push(&mut segments, t_prev, start_t, prev.pos, prev.pos, false, prev.drag_origin);
+                push(&mut segments, t_prev, start_t, prev.pos, prev.pos, false, prev.drag_origin, state);
             }
             if arrive_t > start_t + EPS {
-                push(&mut segments, start_t, arrive_t, prev.pos, next.pos, true, prev.drag_origin);
+                push(&mut segments, start_t, arrive_t, prev.pos, next.pos, true, prev.drag_origin, state);
             }
             if t_next > arrive_t + EPS {
-                push(&mut segments, arrive_t, t_next, next.pos, next.pos, false, next.drag_origin);
+                push(&mut segments, arrive_t, t_next, next.pos, next.pos, false, next.drag_origin, state);
             }
         }
         let last = sorted.last().unwrap();
+        let last_state = *resolved_state.last().unwrap();
         if dur >= last.t.get() {
-            push(&mut segments, last.t.get(), dur, last.pos, last.pos, false, last.drag_origin);
+            push(&mut segments, last.t.get(), dur, last.pos, last.pos, false, last.drag_origin, last_state);
         }
 
-        Self { segments, impacts, duration, first_event_t: Some(first_t), hide_before_first, ripple_sec: params.ripple_sec }
+        Self { segments, cursor_names, impacts, duration, first_event_t: Some(first_t), hide_before_first, ripple_sec: params.ripple_sec }
     }
 
     pub fn ripple_sec(&self) -> f64 { self.ripple_sec }
@@ -187,6 +226,8 @@ impl PointerTrack {
             y: pos.y.get(),
             dragging: s.drag_origin.is_some(),
             drag_origin: s.drag_origin.map(|p| (p.x.get(), p.y.get())),
+            visible: s.visible,
+            cursor: s.cursor_idx.map(|i| self.cursor_names[i].clone()),
             active_impacts,
         })
     }

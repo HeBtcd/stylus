@@ -1,22 +1,23 @@
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use stylus::{
-    AudioMode, CameraFrame, CameraParams, CameraSource, CameraTrack, CoordSpace, DEFAULT_COLS,
-    DEFAULT_CURSOR_SCALE, DEFAULT_FPS_STR, DEFAULT_STEP_DURATION_SEC, DEFAULT_TILE_WIDTH,
-    DEFAULT_ZOOM_SCALE, FrameRate, MIN_TILE_WIDTH, ManifestIssue, NonNeg, OutputSchedule,
-    PointerEvent, PointerFrame, PointerParams, PointerTrack, PosF64, PreflightReport,
-    ResolvedPolicy, StylusError, TimedFrame, ValidDims, VideoMetadata, Zoom, analyze_timeline,
-    blank_canvas, collect_frame_sequence, collect_timed_frames, compose_frame_grid,
-    composite_frame, derive_camera_keyframes, extract_video_frames_by_indices, load_png_rgba,
-    parse_camera_keyframes, parse_frame_manifest, parse_pointer_events, paths_refer_to_same_file,
-    plan_audio_mux, probe_video, render_video_stream, timed_frame_index_at, verify_video,
+    AudioMode, CameraFrame, CameraParams, CameraSource, CameraTrack, CoordSpace, CursorSpec,
+    CursorSprites, DEFAULT_COLS, DEFAULT_CURSOR_SCALE, DEFAULT_FPS_STR, DEFAULT_STEP_DURATION_SEC,
+    DEFAULT_TILE_WIDTH, DEFAULT_ZOOM_SCALE, FrameRate, MIN_TILE_WIDTH, ManifestIssue, NonNeg,
+    OutputSchedule, PointerEvent, PointerFrame, PointerParams, PointerTrack, PosF64,
+    PreflightReport, ResolvedPolicy, StylusError, TimedFrame, ValidDims, VideoMetadata, Zoom,
+    analyze_timeline, blank_canvas, collect_frame_sequence, collect_timed_frames,
+    compose_frame_grid, composite_frame, derive_camera_keyframes, extract_video_frames_by_indices,
+    load_png_rgba, parse_camera_keyframes, parse_cursor_registry, parse_frame_manifest,
+    parse_pointer_events, paths_refer_to_same_file, plan_audio_mux, probe_video,
+    render_video_stream, timed_frame_index_at, validate_event_cursors, verify_video,
     write_bytes_atomic,
 };
 
@@ -35,6 +36,7 @@ struct Cli {
 struct InputArgs {
     #[arg(long)] events: Option<PathBuf>,
     #[arg(long)] camera: Option<PathBuf>,
+    #[arg(long)] cursors: Option<PathBuf>,
     #[arg(long, value_enum, default_value_t = CoordSpace::Normalized)]
     coords: CoordSpace,
     #[arg(long)] width: Option<u32>,
@@ -268,12 +270,20 @@ impl MediaSource {
     }
 }
 
+fn load_cursor_registry(reader: &mut InputReader, path: Option<&Path>) -> Result<BTreeMap<String, CursorSpec>, StylusError> {
+    let Some(p) = path else { return Ok(BTreeMap::new()); };
+    let text = reader.read_text(p)?;
+    let base_dir = (p != Path::new("-")).then(|| p.parent()).flatten().filter(|d| !d.as_os_str().is_empty());
+    parse_cursor_registry(&text, base_dir)
+}
+
 struct PreparedTracks {
     events: Vec<PointerEvent>,
     pointer_track: Option<PointerTrack>,
     camera_track: CameraTrack,
     track_dur: NonNeg,
     cursor_scale: PosF64,
+    cursor_registry: BTreeMap<String, CursorSpec>,
     policy: ResolvedPolicy,
 }
 
@@ -295,6 +305,8 @@ fn prepare_tracks(
         Some(p) => parse_pointer_events(&reader.read_text(p)?, tuning.input.coords, dims)?,
         None => Vec::new(),
     };
+    let cursor_registry = load_cursor_registry(reader, tuning.input.cursors.as_deref())?;
+    validate_event_cursors(&events, &cursor_registry)?;
 
     let (keyframes, auto_zoom, camera_source) = match &tuning.input.camera {
         Some(p) => (parse_camera_keyframes(&reader.read_text(p)?, tuning.input.coords, dims, default_hold)?, false, CameraSource::Explicit),
@@ -305,7 +317,7 @@ fn prepare_tracks(
     let pointer_track = (!events.is_empty()).then(|| PointerTrack::build(&events, dur, tuning.synthesize, ptr_params));
     let camera_track = CameraTrack::build(&keyframes, dur, cam_params);
     let policy = ResolvedPolicy { synthesize: tuning.synthesize, auto_zoom, camera_source, fps, fps_source };
-    Ok(PreparedTracks { events, pointer_track, camera_track, track_dur: dur, cursor_scale, policy })
+    Ok(PreparedTracks { events, pointer_track, camera_track, track_dur: dur, cursor_scale, cursor_registry, policy })
 }
 
 fn emit_warnings_stderr(report: &PreflightReport) {
@@ -323,10 +335,17 @@ fn collect_input_paths(input: &InputArgs, src: &SourceArgs) -> Vec<(&'static str
     let mut paths = Vec::new();
     if let Some(p) = &input.events && p != Path::new("-") { paths.push(("--events", p.clone())); }
     if let Some(p) = &input.camera && p != Path::new("-") { paths.push(("--camera", p.clone())); }
+    if let Some(p) = &input.cursors && p != Path::new("-") { paths.push(("--cursors", p.clone())); }
     if let Some(p) = &src.video { paths.push(("--video", p.clone())); }
     if let Some(p) = &src.frame_manifest && p != Path::new("-") { paths.push(("--frame-manifest", p.clone())); }
     if let Some(p) = &src.frames { paths.push(("--frames", p.clone())); }
     paths
+}
+
+fn append_cursor_input_paths(registry: &BTreeMap<String, CursorSpec>, reads: &mut Vec<(&'static str, PathBuf)>) {
+    for spec in registry.values() {
+        reads.push(("cursor_sprite", spec.path.clone()));
+    }
 }
 
 fn append_opened_input_paths(media: &OpenedMedia, reads: &mut Vec<(&'static str, PathBuf)>) {
@@ -396,17 +415,23 @@ fn run(cli: Cli) -> Result<u8, StylusError> {
             let writes: Vec<(&str, &Path)> = report.as_deref().map(|p| ("--report", p)).into_iter().collect();
             check_path_collisions(&writes, &reads)?;
             if !src.has_any() {
-                if tuning.input.events.is_none() && tuning.input.camera.is_none() {
-                    return Err(StylusError::Cli("check requires --events, --camera, or a media source".into()));
+                if tuning.input.events.is_none() && tuning.input.camera.is_none() && tuning.input.cursors.is_none() {
+                    return Err(StylusError::Cli("check requires --events, --camera, --cursors, or a media source".into()));
                 }
                 if tuning.auto_zoom && tuning.input.camera.is_some() {
                     return Err(StylusError::Cli("--auto-zoom conflicts with explicit --camera".into()));
                 }
                 let dims = resolve_dims(tuning.input.width, tuning.input.height, None)?;
                 let default_hold = NonNeg::try_new(CameraParams::default().default_hold_sec).unwrap();
-                if let Some(p) = &tuning.input.events {
-                    parse_pointer_events(&reader.read_text(p)?, tuning.input.coords, dims)?;
-                }
+                let events = match &tuning.input.events {
+                    Some(p) => parse_pointer_events(&reader.read_text(p)?, tuning.input.coords, dims)?,
+                    None => Vec::new(),
+                };
+                let registry = load_cursor_registry(&mut reader, tuning.input.cursors.as_deref())?;
+                append_cursor_input_paths(&registry, &mut reads);
+                check_path_collisions(&writes, &reads)?;
+                validate_event_cursors(&events, &registry)?;
+                CursorSprites::load(&registry)?;
                 if let Some(p) = &tuning.input.camera {
                     parse_camera_keyframes(&reader.read_text(p)?, tuning.input.coords, dims, default_hold)?;
                 }
@@ -414,11 +439,13 @@ fn run(cli: Cli) -> Result<u8, StylusError> {
             }
             let mut media = MediaSource::open("check", &mut reader, src, false)?;
             append_opened_input_paths(&media, &mut reads);
-            check_path_collisions(&writes, &reads)?;
             let (fps_r, fps_src) = resolve_fps(fps.as_deref(), &media)?;
             let schedule = OutputSchedule::build(media.dur, fps_r, media.dims)?;
             append_audio_warnings(&mut media, AudioMode::Auto, schedule.encoded_duration);
             let prep = prepare_tracks(&mut reader, &tuning, Some(media.dims), media.dur, fps_r, fps_src)?;
+            append_cursor_input_paths(&prep.cursor_registry, &mut reads);
+            check_path_collisions(&writes, &reads)?;
+            CursorSprites::load(&prep.cursor_registry)?;
             let pf = analyze_timeline(&prep.events, prep.pointer_track.as_ref(), &prep.camera_track, &schedule, prep.policy, &media.manifest_issues, media.source_end_sec, &media.extra_warnings);
             if let Some(rp) = &report { write_report_file(rp, &pf)?; }
             println!("{}", serde_json::to_string_pretty(&pf).unwrap());
@@ -456,6 +483,9 @@ fn run(cli: Cli) -> Result<u8, StylusError> {
                 return Err(StylusError::Cli(format!("--cols >= 1 and --tile-width >= {MIN_TILE_WIDTH}")));
             }
             let prep = prepare_tracks(&mut reader, &tuning, Some(media.dims), media.dur, fps_r, fps_src)?;
+            append_cursor_input_paths(&prep.cursor_registry, &mut reads);
+            check_path_collisions(&writes, &reads)?;
+            let cursors = CursorSprites::load(&prep.cursor_registry)?;
 
             let video_cache: HashMap<usize, Vec<u8>> = match &media.source {
                 MediaSource::Video { path, meta } => {
@@ -482,7 +512,7 @@ fn run(cli: Cli) -> Result<u8, StylusError> {
                 let pf = prep.pointer_track.as_ref().and_then(|tr| tr.evaluate(tc));
                 let cf = prep.camera_track.evaluate(tc);
                 let rgba = fetch_rgba(0, req_t)?;
-                let pm = composite_frame(&rgba, media.dims, dst_full, pf.as_ref(), cf.viewport(), prep.cursor_scale);
+                let pm = composite_frame(&rgba, media.dims, dst_full, pf.as_ref(), cf.viewport(), prep.cursor_scale, &cursors);
                 save_pixmap_atomic(&out, &pm)?;
                 println!("{}", serde_json::to_string_pretty(&json!({
                     "frame": at_frame[0], "t": tc.get(),
@@ -507,7 +537,7 @@ fn run(cli: Cli) -> Result<u8, StylusError> {
                             let cf = prep.camera_track.evaluate(tc);
                             let res = fetch_rgba(i, req_t).map(|rgba| {
                                 (
-                                    composite_frame(&rgba, media.dims, tile_dims, pf.as_ref(), cf.viewport(), prep.cursor_scale),
+                                    composite_frame(&rgba, media.dims, tile_dims, pf.as_ref(), cf.viewport(), prep.cursor_scale, &cursors),
                                     json!({ "index": i, "frame": at_frame[i], "t": tc.get(), "pointer": pf, "camera": cf }),
                                 )
                             });
@@ -545,6 +575,9 @@ fn run(cli: Cli) -> Result<u8, StylusError> {
             let audio_mode = if mute { AudioMode::Mute } else { AudioMode::Auto };
             append_audio_warnings(&mut media, audio_mode, schedule.encoded_duration);
             let prep = prepare_tracks(&mut reader, &tuning, Some(media.dims), media.dur, fps_r, fps_src)?;
+            append_cursor_input_paths(&prep.cursor_registry, &mut reads);
+            check_path_collisions(&writes, &reads)?;
+            let cursors = CursorSprites::load(&prep.cursor_registry)?;
 
             let pf = analyze_timeline(&prep.events, prep.pointer_track.as_ref(), &prep.camera_track, &schedule, prep.policy.clone(), &media.manifest_issues, media.source_end_sec, &media.extra_warnings);
             if let Some(rp) = &report { write_report_file(rp, &pf)?; }
@@ -560,7 +593,7 @@ fn run(cli: Cli) -> Result<u8, StylusError> {
 
             let mut summary = render_video_stream(
                 media.source.as_video_source(media.dims), &out, &schedule,
-                prep.pointer_track.as_ref(), &prep.camera_track, prep.cursor_scale, audio_spec.as_ref(),
+                prep.pointer_track.as_ref(), &prep.camera_track, prep.cursor_scale, &cursors, audio_spec.as_ref(),
             )?;
             summary.audio_strategy = audio_strategy;
             summary.policy = Some(prep.policy);
