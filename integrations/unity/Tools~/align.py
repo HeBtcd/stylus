@@ -46,11 +46,36 @@ def rows(path, header):
 def read_marks(path):
     marks = []
     if path.exists():
-        for line, (kind, x, y) in enumerate(rows(path, ["kind", "x", "y"]), 2):
-            x, y = float(x), float(y)
-            if kind not in KINDS or not (0 <= x <= 1 and 0 <= y <= 1):
-                raise ValueError(f"marks.csv line {line}: invalid kind or coordinates")
-            marks.append((kind, x, y))
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            reader = csv.reader(stream, strict=True)
+            header = next(reader, None)
+            if header not in (["kind", "x", "y"], ["kind", "x", "y", "cursor", "visible"]):
+                raise ValueError("marks.csv requires header kind,x,y or kind,x,y,cursor,visible")
+            has_cursor_cols = len(header) == 5
+            for row in reader:
+                line = reader.line_num
+                if len(row) != len(header):
+                    raise ValueError(f"marks.csv line {line}: wrong column count")
+                kind, x_raw, y_raw = row[0], row[1], row[2]
+                x, y = float(x_raw), float(y_raw)
+                if kind not in KINDS or not (0 <= x <= 1 and 0 <= y <= 1):
+                    raise ValueError(f"marks.csv line {line}: invalid kind or coordinates")
+                cursor = None
+                visible = None
+                if has_cursor_cols:
+                    raw_cursor, raw_visible = row[3], row[4]
+                    if raw_cursor != "":
+                        if raw_cursor.strip() == "":
+                            raise ValueError(f"marks.csv line {line}: invalid cursor")
+                        cursor = raw_cursor
+                    if raw_visible != "":
+                        if raw_visible == "true":
+                            visible = True
+                        elif raw_visible == "false":
+                            visible = False
+                        else:
+                            raise ValueError(f"marks.csv line {line}: invalid visible flag")
+                marks.append((kind, x, y, cursor, visible))
     return marks
 
 
@@ -74,8 +99,13 @@ def align(frames, marks, base, pts):
         if not len(events) <= through <= len(marks):
             raise ValueError(f"Unity frame {frame}: invalid cumulative mark count")
         while len(events) < through:
-            kind, x, y = marks[len(events)]
-            events.append(dict(t=float(elapsed), kind=kind, x=x, y=y))
+            kind, x, y, cursor, visible = marks[len(events)]
+            event = dict(t=float(elapsed), kind=kind, x=x, y=y)
+            if cursor is not None:
+                event["cursor"] = cursor
+            if visible is not None:
+                event["visible"] = visible
+            events.append(event)
     if len(events) != len(marks):
         raise ValueError("marks remain after the last video frame")
     return events

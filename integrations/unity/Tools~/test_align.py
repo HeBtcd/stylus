@@ -91,6 +91,30 @@ class AlignmentTests(unittest.TestCase):
                 self.run_capture()
         self.assertEqual(self.output.getvalue(), "")
 
+    def test_cursor_and_visible_marks(self):
+        self.marks = (
+            "kind,x,y,cursor,visible\n"
+            "move,0,1,hand,true\n"
+            "click,.25,.75,,\n"
+            "refused,1,0,arrow,false\n"
+        )
+        self.assertEqual(self.run_capture(), (3, 3))
+        self.assertEqual([json.loads(line) for line in self.output.getvalue().splitlines()], [
+            dict(t=0.017, kind="move", x=0, y=1, cursor="hand", visible=True),
+            dict(t=0.017, kind="click", x=0.25, y=0.75),
+            dict(t=0.063, kind="refused", x=1, y=0, cursor="arrow", visible=False),
+        ])
+
+    def test_bad_cursor_and_visible_marks(self):
+        for row in ("move,0,1, ,true", "move,0,1,hand,yes", "move,0,1,hand,True", "move,0,1,hand", "move,0,1"):
+            self.marks = f"kind,x,y,cursor,visible\n{row}\nclick,.25,.75,,\nrefused,1,0,,\n"
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                self.run_capture()
+        self.marks = "kind,x,y,cursor\nmove,0,1,hand\nclick,.25,.75,\nrefused,1,0,\n"
+        with self.assertRaises(ValueError):
+            self.run_capture()
+        self.assertEqual(self.output.getvalue(), "")
+
     def test_existing_output(self):
         with self.assertRaises(FileExistsError):
             self.run_capture(existing=True)

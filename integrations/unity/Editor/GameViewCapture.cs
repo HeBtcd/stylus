@@ -49,7 +49,7 @@ namespace Stylus
             s_Through = 0;
             s_Captured = 0;
             s_Frames = new StringBuilder("frame,ticks,through\n");
-            s_Marks = new StringBuilder("kind,x,y\n");
+            s_Marks = new StringBuilder("kind,x,y,cursor,visible\n");
             s_Background = Application.runInBackground;
             s_Settings = ScriptableObject.CreateInstance<RecorderControllerSettings>();
             s_Controller = new RecorderController(s_Settings);
@@ -94,15 +94,18 @@ namespace Stylus
             }
         }
 
-        public static bool Mark(string kind, float x, float y)
+        public static bool Mark(string kind, float x, float y, string cursor = null, bool? visible = null)
         {
             if (!Ready || !(x >= 0 && x <= 1 && y >= 0 && y <= 1) ||
-                (kind != "move" && kind != "click" && kind != "double_click" && kind != "refused"))
+                (kind != "move" && kind != "click" && kind != "double_click" && kind != "refused") ||
+                (cursor != null && (string.IsNullOrWhiteSpace(cursor) || cursor.IndexOfAny(s_InvalidCursorChars) >= 0)))
             {
                 return false;
             }
 
-            s_Marks.AppendLine(FormattableString.Invariant($"{kind},{x:R},{y:R}"));
+            var cursorCell = cursor ?? string.Empty;
+            var visibleCell = visible.HasValue ? (visible.Value ? "true" : "false") : string.Empty;
+            s_Marks.AppendLine(FormattableString.Invariant($"{kind},{x:R},{y:R},{cursorCell},{visibleCell}"));
             s_Count++;
             return true;
         }
@@ -249,6 +252,8 @@ namespace Stylus
         private static int s_Count;
 
         private static int s_Through;
+
+        private static readonly char[] s_InvalidCursorChars = { ',', '\r', '\n', '"' };
 
         private static int s_Captured;
     }
